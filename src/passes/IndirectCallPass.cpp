@@ -1,0 +1,110 @@
+#include "kiwi_llvm/Passes.hpp"
+#include "kiwi_llvm/ObfUtils.hpp"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/Support/Alignment.h"
+
+#include <algorithm>
+#include <vector>
+
+using namespace llvm;
+
+namespace kiwi_llvm {
+
+unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets,
+                          GlobalVariable *IcallKeyGV, uint64_t IcallKeyInit,
+                          std::mt19937_64 &rng) {
+  std::vector<CallInst *> CallSites;
+  SmallPtrSet<Function *, 32> CalleeSet;
+  std::vector<Function *> Callees;
+
+  for (Function *F : Targets) {
+    if (!F || F->isDeclaration() || F->empty()) continue;
+    for (BasicBlock &BB : *F) {
+      for (Instruction &I : BB) {
+        auto *CI = dyn_cast<CallInst>(&I);
+        if (!CI || CI->isInlineAsm() || CI->isMustTailCall()) continue;
+        Function *Callee = CI->getCalledFunction();
+        if (!Callee || Callee->isIntrinsic() || Callee->isVarArg()) continue;
+        if (Callee->getName().starts_with("__kiwi_") || Callee->getName().starts_with("llvm.")) {
+          continue;
+        }
+        if (Callee->hasDLLImportStorageClass() || Callee->hasFnAttribute(Attribute::NoDuplicate) ||
+            Callee->hasFnAttribute(Attribute::Convergent) ||
+            Callee->hasFnAttribute(Attribute::ReturnsTwice)) {
+          continue;
+        }
+        if (CI->countOperandBundlesOfType(LLVMContext::OB_preallocated) > 0) continue;
+
+        CallSites.push_back(CI);
+        if (CalleeSet.insert(Callee).second) {
+          Callees.push_back(Callee);
+        }
+      }
+    }
+  }
+
+  if (CallSites.empty() || Callees.empty()) return 0;
+
+  for (size_t i = Callees.size() - 1; i > 0; --i) {
+    size_t j = static_cast<size_t>(nextRand(rng) % (i + 1));
+    std::swap(Callees[i], Callees[j]);
+  }
+
+  LLVMContext &Ctx = M.getContext();
+  Type *I32 = Type::getInt32Ty(Ctx);
+  Type *I64 = Type::getInt64Ty(Ctx);
+  Type *PtrTy = PointerType::getUnqual(Ctx);
+
+  DenseMap<Function *, uint32_t> IndexMap;
+  IndexMap.reserve(static_cast<unsigned>(Callees.size()));
+  std::vector<Constant *> TableElems;
+  TableElems.reserve(Callees.size());
+
+  for (size_t i = 0; i < Callees.size(); ++i) {
+    IndexMap[Callees[i]] = static_cast<uint32_t>(i);
+    TableElems.push_back(Callees[i]);
+  }
+
+  ArrayType *ArrTy = ArrayType::get(PtrTy, TableElems.size());
+  Constant *ArrInit = ConstantArray::get(ArrTy, TableElems);
+  std::string TableName = "kw.icall.tbl." + toHex64(nextRand(rng));
+  auto *TableGV = new GlobalVariable(M, ArrTy, false, GlobalValue::InternalLinkage,
+                                     ArrInit, TableName);
+  TableGV->setAlignment(Align(8));
+
+  uint32_t BaseKey32 = static_cast<uint32_t>(IcallKeyInit);
+  Value *Zero64 = ConstantInt::get(I64, 0);
+  unsigned Rewritten = 0;
+
+  for (CallInst *CI : CallSites) {
+    Function *Callee = CI->getCalledFunction();
+    auto It = IndexMap.find(Callee);
+    if (It == IndexMap.end()) continue;
+
+    IRBuilder<> B(CI);
+    uint32_t SiteSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
+    uint32_t EncIdx = It->second ^ (BaseKey32 + SiteSalt);
+
+    LoadInst *RawKey = B.CreateLoad(I64, IcallKeyGV, true, "kw.ic.k64");
+    Value *BarKey = insertOpaqueBarrier(B, M, RawKey, "kw.ic.kbar");
+    Value *Key32 = B.CreateTrunc(BarKey, I32, "kw.ic.k32");
+    Value *KeyMix = B.CreateAdd(Key32, ConstantInt::get(I32, SiteSalt), "kw.ic.kmix");
+    Value *RealIdx = B.CreateXor(ConstantInt::get(I32, EncIdx), KeyMix, "kw.ic.idx");
+    Value *Idx64 = B.CreateZExt(RealIdx, I64, "kw.ic.idx64");
+    Value *SlotPtr = B.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.ic.slot");
+    LoadInst *FnPtr = B.CreateLoad(PtrTy, SlotPtr, "kw.ic.fn");
+    Value *BarFn = insertOpaqueBarrier(B, M, FnPtr, "kw.ic.fnbar");
+
+    CI->setCalledOperand(BarFn);
+    ++Rewritten;
+  }
+
+  return Rewritten;
+}
+
+}

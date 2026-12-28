@@ -40,6 +40,14 @@ uint64_t fnv1a64(StringRef S) {
   return h;
 }
 
+uint64_t modInv64(uint64_t oddVal) {
+  uint64_t inv = 1;
+  for (int i = 0; i < 6; ++i) {
+    inv *= 2ULL - oddVal * inv;
+  }
+  return inv;
+}
+
 std::string toHex64(uint64_t v) {
   char buf[17];
   std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
@@ -56,8 +64,8 @@ Value *insertOpaqueBarrier(IRBuilder<> &B, Module &M, Value *V, const Twine &Nam
     return V;
   }
   Type *Ty = V->getType();
-  FunctionType *AsmTy = FunctionType::get(Ty, {Ty}, /*isVarArg=*/false);
-  InlineAsm *IA = InlineAsm::get(AsmTy, "", "=r,0", /*hasSideEffects=*/true);
+  FunctionType *AsmTy = FunctionType::get(Ty, {Ty}, false);
+  InlineAsm *IA = InlineAsm::get(AsmTy, "", "=r,0", true);
   return B.CreateCall(AsmTy, IA, {V}, Name);
 }
 
@@ -66,7 +74,7 @@ GlobalVariable *getOrCreateObfGlobal(Module &M, Type *Ty, uint64_t InitVal, Stri
   if (auto *Existing = M.getNamedGlobal(Name)) {
     return Existing;
   }
-  auto *GV = new GlobalVariable(M, Ty, /*isConstant=*/false, GlobalValue::LinkOnceAnyLinkage,
+  auto *GV = new GlobalVariable(M, Ty, false, GlobalValue::LinkOnceAnyLinkage,
                                 ConstantInt::get(Ty, InitVal), Name);
   GV->setAlignment(Align(8));
   Triple TT(M.getTargetTriple());
@@ -195,4 +203,4 @@ bool isPureCloneableInstruction(const Instruction &I) {
   return true;
 }
 
-} // namespace kiwi_llvm
+}

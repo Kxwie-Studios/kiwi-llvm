@@ -14,9 +14,9 @@
 namespace kiwi_llvm {
 
 enum class TargetMode {
-  All,       // Obfuscate all eligible user functions (skipping kiwi_noobf & runtime helpers)
-  Annotated, // Obfuscate only functions marked __attribute__((annotate("kiwi_obf")))
-  Filter,    // Obfuscate only functions matching KIWI_LLVM_INCLUDE patterns
+  All,
+  Annotated,
+  Filter,
 };
 
 struct PassMask {
@@ -25,11 +25,12 @@ struct PassMask {
   bool bcf = true;
   bool cff = true;
   bool ibr = true;
+  bool icall = true;
   bool constBlind = true;
   bool mba = true;
 
   bool anyFunctionPass() const {
-    return split || bcf || cff || ibr || constBlind || mba;
+    return split || bcf || cff || ibr || icall || constBlind || mba;
   }
 };
 
@@ -40,20 +41,22 @@ struct PassConfig {
   TargetMode mode = TargetMode::All;
   PassMask passes;
 
-  unsigned splitCount = 2;      // Max splits per eligible basic block
-  unsigned bcfProb = 55;        // Percentage (0..100) of non-entry blocks guarded by BCF
-  unsigned mbaDensity = 70;     // Percentage (0..100) of user BinaryOperators substituted
-  unsigned mbaDepth = 1;        // 1 = standard, 2 = nested MBA on strong preset
-  unsigned maxConstSites = 96;  // Max constant-blinding sites per function
-  unsigned minStringLen = 4;    // Minimum C-string length (excluding null) to encrypt
+  unsigned splitCount = 2;
+  unsigned bcfProb = 55;
+  unsigned cffDecoyStates = 3;
+  unsigned mbaDensity = 70;
+  unsigned mbaDepth = 1;
+  unsigned maxConstSites = 96;
+  unsigned minStringLen = 4;
+  bool stackStrings = true;
   bool encryptAllStrings = false;
   bool skipO0 = false;
   bool printStats = false;
+  std::string reportPath;
 
   std::vector<std::string> includePatterns;
   std::vector<std::string> excludePatterns;
 
-  // Populated per-module from llvm.global.annotations.
   llvm::SmallPtrSet<const llvm::Function *, 32> annotatedInclude;
   llvm::SmallPtrSet<const llvm::Function *, 32> annotatedExclude;
   llvm::DenseMap<const llvm::Function *, PassMask> functionPassOverrides;
@@ -66,20 +69,35 @@ struct PassConfig {
   PassMask effectivePassesFor(const llvm::Function &F) const;
 };
 
+struct StringEncryptResult {
+  unsigned stackEncrypted = 0;
+  unsigned ctorEncrypted = 0;
+
+  unsigned total() const { return stackEncrypted + ctorEncrypted; }
+};
+
 struct PassStats {
+  uint64_t seed = 0;
   unsigned functionsVisited = 0;
   unsigned functionsObfuscated = 0;
+  unsigned blocksBefore = 0;
+  unsigned blocksAfter = 0;
+  unsigned instsBefore = 0;
+  unsigned instsAfter = 0;
   unsigned blocksSplit = 0;
-  unsigned stringsEncrypted = 0;
+  unsigned stringsStack = 0;
+  unsigned stringsCtor = 0;
   unsigned bcfBlocksAdded = 0;
   unsigned functionsFlattened = 0;
   unsigned indirectBranches = 0;
+  unsigned indirectCalls = 0;
   unsigned constantsBlinded = 0;
   unsigned mbaSubstitutions = 0;
 
   void print(llvm::StringRef ModuleId) const;
+  void writeJsonReport(llvm::StringRef Path, llvm::StringRef ModuleId) const;
 };
 
 PassMask parsePassList(llvm::StringRef Spec);
 
-} // namespace kiwi_llvm
+}

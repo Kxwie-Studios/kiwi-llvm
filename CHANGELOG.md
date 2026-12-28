@@ -2,7 +2,7 @@
 
 ## v1.0.0
 
-- Initial release of the modular LLVM 18-21 New Pass Manager obfuscation plugin (`libKiwiLlvmPass`).
-- Added seven composable passes: `split`, `str`, `bcf`, `cff`, `ibr`, `const`, and `mba`.
-- Added `__attribute__((annotate("kiwi_obf")))`, `kiwi_obf:<passes>`, `kiwi_noobf`, glob include/exclude filters, deterministic seeding (`KIWI_LLVM_SEED`), and `light`/`standard`/`strong` presets.
-- Added automated IR Verifier, C/C++ parity, exception unwinding, priority-101 global constructor string encryption, and seed-determinism tests across Linux LLVM 18/19/20 and macOS ARM64.
+- Modular LLVM 18-21 New Pass Manager obfuscation plugin (`libKiwiLlvmPass`) with eight composable passes: `split`, `str`, `bcf`, `cff`, `ibr`, `icall`, `const`, and `mba`.
+- Hybrid string encryption with callsite stack decryption + volatile wipe for non-escaping literals and priority-101 `llvm.global_ctors` fallback.
+- Four wrapping-safe algebraic opaque predicate families in BCF, decoy switch states in ARX-keyed CFF, PIC/PIE-safe indirect branches and indirect call tables, affine constant blinding, and affine-wrapped MBA.
+- Annotation/glob targeting (`kiwi_obf`, `kiwi_obf:<passes>`, `kiwi_noobf`), deterministic seeding (`KIWI_LLVM_SEED`), stderr telemetry (`KIWI_LLVM_STATS`), and JSON metrics output (`KIWI_LLVM_REPORT`).

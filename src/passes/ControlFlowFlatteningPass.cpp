@@ -14,6 +14,7 @@ using namespace llvm;
 namespace kiwi_llvm {
 
 bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeedGV,
+                              GlobalVariable *OpaqueSaltGV, unsigned decoyStates,
                               std::mt19937_64 &rng) {
   if (F.size() <= 2) return false;
 
@@ -80,7 +81,7 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
     }
   }
   for (Instruction *Reg : crossBlockRegs) {
-    DemoteRegToStack(*Reg, /*VolatileLoads=*/false);
+    DemoteRegToStack(*Reg, false);
   }
 
   std::vector<BasicBlock *> origBBs;
@@ -114,8 +115,9 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
   }
 
   std::vector<uint32_t> stateIds;
-  stateIds.reserve(origBBs.size());
-  for (size_t i = 0; i < origBBs.size(); ++i) {
+  stateIds.reserve(origBBs.size() + decoyStates);
+
+  auto allocUniqueStateId = [&]() -> uint32_t {
     uint32_t cand = 0;
     bool unique = false;
     while (!unique) {
@@ -129,7 +131,11 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
       }
     }
     stateIds.push_back(cand);
-    stateMap[origBBs[i]] = cand;
+    return cand;
+  };
+
+  for (BasicBlock *BB : origBBs) {
+    stateMap[BB] = allocUniqueStateId();
   }
 
   LLVMContext &Ctx = F.getContext();
@@ -154,7 +160,7 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
                               ConstantInt::get(I32, DispatchMaskConst), "kw.cff.mask");
     Value *Xored = B.CreateXor(TargetId, Mask, "kw.cff.sx");
     Value *EncState = B.CreateAdd(Xored, ActiveKey, "kw.cff.enc");
-    B.CreateStore(EncState, StateVar, /*isVolatile=*/true);
+    B.CreateStore(EncState, StateVar, true);
   };
 
   auto rewriteTerminator = [&](BasicBlock *BB, Instruction *Term, Value *ActiveKey,
@@ -193,7 +199,7 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
           if (It != trampolines.end()) return It->second;
           BasicBlock *Tramp = BasicBlock::Create(Ctx, "kw.cff.tramp", &F, LoopEnd);
           IRBuilder<> TB(Tramp);
-          LoadInst *TrampKey = TB.CreateLoad(I32, KeyVar, /*isVolatile=*/true, "kw.cff.tkey");
+          LoadInst *TrampKey = TB.CreateLoad(I32, KeyVar, true, "kw.cff.tkey");
           emitEncryptedStateStore(TB, ConstantInt::get(I32, stateMap[Dest]), TrampKey);
           TB.CreateBr(NextLoopBB);
           trampolines[Dest] = Tramp;
@@ -209,23 +215,24 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
 
   {
     IRBuilder<> InitB(EntryTerm);
-    LoadInst *Seed64 = InitB.CreateLoad(I64, OpaqueSeedGV, /*isVolatile=*/true, "kw.cff.seed");
+    LoadInst *Seed64 = InitB.CreateLoad(I64, OpaqueSeedGV, true, "kw.cff.seed");
     Value *SeedBar = insertOpaqueBarrier(InitB, M, Seed64, "kw.cff.sbar");
     Value *Seed32 = InitB.CreateTrunc(SeedBar, I32, "kw.cff.s32");
     uint32_t EntrySalt = static_cast<uint32_t>(nextRand(rng) | 1u);
     Value *InitKey = InitB.CreateXor(Seed32, ConstantInt::get(I32, EntrySalt), "kw.cff.ikey");
-    InitB.CreateStore(InitKey, KeyVar, /*isVolatile=*/true);
+    InitB.CreateStore(InitKey, KeyVar, true);
     rewriteTerminator(Entry, EntryTerm, InitKey, LoopEntry);
   }
 
   IRBuilder<> DispB(LoopEntry);
-  LoadInst *EncState = DispB.CreateLoad(I32, StateVar, /*isVolatile=*/true, "kw.cff.enc");
-  LoadInst *CurKey = DispB.CreateLoad(I32, KeyVar, /*isVolatile=*/true, "kw.cff.key");
+  LoadInst *EncState = DispB.CreateLoad(I32, StateVar, true, "kw.cff.enc");
+  LoadInst *CurKey = DispB.CreateLoad(I32, KeyVar, true, "kw.cff.key");
   Value *DecMask = DispB.CreateXor(createRotl32(DispB, CurKey, DispatchRot),
                                    ConstantInt::get(I32, DispatchMaskConst), "kw.cff.dmask");
   Value *Unadded = DispB.CreateSub(EncState, CurKey, "kw.cff.unadd");
   Value *DecState = DispB.CreateXor(Unadded, DecMask, "kw.cff.dec");
-  SwitchInst *Sw = DispB.CreateSwitch(DecState, DefaultBB, static_cast<unsigned>(origBBs.size()));
+  SwitchInst *Sw = DispB.CreateSwitch(
+      DecState, DefaultBB, static_cast<unsigned>(origBBs.size() + decoyStates));
 
   for (size_t i = 0; i < origBBs.size(); ++i) {
     BasicBlock *BB = origBBs[i];
@@ -239,17 +246,40 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
       unsigned BlockRot = 1u + static_cast<unsigned>(nextRand(rng) % 31u);
       uint32_t BlockXorSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
 
-      LoadInst *PrevKey = KB.CreateLoad(I32, KeyVar, /*isVolatile=*/true, "kw.cff.pkey");
+      LoadInst *PrevKey = KB.CreateLoad(I32, KeyVar, true, "kw.cff.pkey");
       Value *KAdd = KB.CreateAdd(PrevKey, ConstantInt::get(I32, BlockAddSalt), "kw.cff.kadd");
       Value *KRot = createRotl32(KB, KAdd, BlockRot);
       Value *NextKey = KB.CreateXor(KRot, ConstantInt::get(I32, BlockXorSalt), "kw.cff.nkey");
-      KB.CreateStore(NextKey, KeyVar, /*isVolatile=*/true);
+      KB.CreateStore(NextKey, KeyVar, true);
 
       rewriteTerminator(BB, Term, NextKey, LoopEnd);
     }
   }
 
+  for (unsigned d = 0; d < decoyStates; ++d) {
+    uint32_t DecoyId = allocUniqueStateId();
+    BasicBlock *DecoyBB = BasicBlock::Create(Ctx, "kw.cff.decoy", &F, LoopEnd);
+    IRBuilder<> DB(DecoyBB);
+    LoadInst *A = DB.CreateLoad(I64, OpaqueSeedGV, true, "kw.decoy.a");
+    LoadInst *C = DB.CreateLoad(I64, OpaqueSaltGV, true, "kw.decoy.b");
+    Value *Mix = DB.CreateXor(DB.CreateAdd(A, C, "kw.decoy.sum"),
+                              ConstantInt::get(I64, nextRand(rng) | 1ULL), "kw.decoy.x");
+    (void)insertOpaqueBarrier(DB, M, Mix, "kw.decoy.sink");
+
+    LoadInst *PrevKey = DB.CreateLoad(I32, KeyVar, true, "kw.decoy.pk");
+    Value *NextKey = DB.CreateXor(
+        createRotl32(DB, DB.CreateAdd(PrevKey, ConstantInt::get(I32, nextRand(rng) | 1u)),
+                     1u + static_cast<unsigned>(nextRand(rng) % 31u)),
+        ConstantInt::get(I32, nextRand(rng) | 1u), "kw.decoy.nk");
+    DB.CreateStore(NextKey, KeyVar, true);
+
+    uint32_t BogusNext = stateIds[nextRand(rng) % origBBs.size()];
+    emitEncryptedStateStore(DB, ConstantInt::get(I32, BogusNext), NextKey);
+    DB.CreateBr(LoopEnd);
+    Sw->addCase(ConstantInt::get(I32, DecoyId), DecoyBB);
+  }
+
   return true;
 }
 
-} // namespace kiwi_llvm
+}

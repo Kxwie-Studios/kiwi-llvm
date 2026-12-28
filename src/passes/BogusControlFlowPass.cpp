@@ -14,11 +14,61 @@ using namespace llvm;
 
 namespace kiwi_llvm {
 
-// Builds an always-true two-term algebraic invariant opaque predicate anchored by
-// volatile globals + inline-asm compiler barriers:
-//   t1 = (barrier(x1 * x1) + x2) & 1 == 0          (x^2 + x is always even)
-//   t2 = ((u1 * u2) - 1) & 7         == 0          ((2k+1)^2 - 1 == 0 mod 8)
-//   cond = (t1 | t2) == 0 (polarity randomized with swapped targets)
+namespace {
+
+static Value *emitZeroInvariant(IRBuilder<> &B, Module &M, GlobalVariable *SeedGV,
+                                GlobalVariable *SaltGV, unsigned family) {
+  Type *I64 = Type::getInt64Ty(M.getContext());
+
+  switch (family % 4u) {
+  case 0: {
+    LoadInst *X = B.CreateLoad(I64, SeedGV, true, "kw.op.x");
+    Value *X1 = insertOpaqueBarrier(B, M, X, "kw.op.x1");
+    Value *X2 = insertOpaqueBarrier(B, M, X, "kw.op.x2");
+    Value *XSq = insertOpaqueBarrier(B, M, B.CreateMul(X1, X1, "kw.op.xsq"), "kw.op.xsqb");
+    Value *SumEven = B.CreateAdd(XSq, X2, "kw.op.sum");
+    return B.CreateAnd(SumEven, ConstantInt::get(I64, 1), "kw.op.t0");
+  }
+  case 1: {
+    LoadInst *Y = B.CreateLoad(I64, SaltGV, true, "kw.op.y");
+    Value *YOdd = B.CreateOr(Y, ConstantInt::get(I64, 1), "kw.op.odd");
+    Value *U1 = insertOpaqueBarrier(B, M, YOdd, "kw.op.u1");
+    Value *U2 = insertOpaqueBarrier(B, M, YOdd, "kw.op.u2");
+    Value *USq = B.CreateMul(U1, U2, "kw.op.usq");
+    Value *USub = B.CreateSub(USq, ConstantInt::get(I64, 1), "kw.op.usub");
+    return B.CreateAnd(USub, ConstantInt::get(I64, 7), "kw.op.t1");
+  }
+  case 2: {
+    LoadInst *A = B.CreateLoad(I64, SeedGV, true, "kw.op.a");
+    LoadInst *C = B.CreateLoad(I64, SaltGV, true, "kw.op.b");
+    Value *A1 = insertOpaqueBarrier(B, M, A, "kw.op.a1");
+    Value *C1 = insertOpaqueBarrier(B, M, C, "kw.op.b1");
+    Value *A2 = insertOpaqueBarrier(B, M, A, "kw.op.a2");
+    Value *C2 = insertOpaqueBarrier(B, M, C, "kw.op.b2");
+    Value *XorV = B.CreateXor(A1, C1, "kw.op.mx");
+    Value *AndV = B.CreateAnd(A1, C1, "kw.op.ma");
+    Value *MbaSum = B.CreateAdd(XorV, B.CreateShl(AndV, ConstantInt::get(I64, 1), "kw.op.ms"),
+                                "kw.op.msum");
+    Value *RealSum = B.CreateAdd(A2, C2, "kw.op.rsum");
+    return B.CreateSub(MbaSum, RealSum, "kw.op.t2");
+  }
+  default: {
+    LoadInst *Y = B.CreateLoad(I64, SeedGV, true, "kw.op.qy");
+    LoadInst *Z = B.CreateLoad(I64, SaltGV, true, "kw.op.qz");
+    Value *Y1 = insertOpaqueBarrier(B, M, Y, "kw.op.qy1");
+    Value *Z1 = insertOpaqueBarrier(B, M, Z, "kw.op.qz1");
+    Value *LHS = B.CreateSub(B.CreateMul(ConstantInt::get(I64, 7), B.CreateMul(Y1, Y1, "kw.op.yy"),
+                                         "kw.op.7yy"),
+                             ConstantInt::get(I64, 1), "kw.op.qlhs");
+    Value *RHS = B.CreateMul(Z1, Z1, "kw.op.qrhs");
+    Value *IsEq = B.CreateICmpEQ(LHS, RHS, "kw.op.qeq");
+    return B.CreateZExt(IsEq, I64, "kw.op.t3");
+  }
+  }
+}
+
+}
+
 unsigned runBogusControlFlow(Function &F, Module &M, GlobalVariable *OpaqueSeedGV,
                              GlobalVariable *OpaqueSaltGV, unsigned bcfProb,
                              std::mt19937_64 &rng) {
@@ -69,7 +119,7 @@ unsigned runBogusControlFlow(Function &F, Module &M, GlobalVariable *OpaqueSeedG
       }
     }
     for (Instruction *Def : escapingDefs) {
-      DemoteRegToStack(*Def, /*VolatileLoads=*/false);
+      DemoteRegToStack(*Def, false);
     }
 
     bool bodyIsPure = true;
@@ -123,8 +173,7 @@ unsigned runBogusControlFlow(Function &F, Module &M, GlobalVariable *OpaqueSeedG
             for (unsigned idx = 0; idx < BO->getNumOperands(); ++idx) {
               if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(idx))) {
                 uint64_t mask = nextRand(rng) | 1ULL;
-                APInt mutated =
-                    CI->getValue() ^ APInt(CI->getBitWidth(), mask, /*isSigned=*/false);
+                APInt mutated = CI->getValue() ^ APInt(CI->getBitWidth(), mask, false);
                 BO->setOperand(idx, ConstantInt::get(CI->getType(), mutated));
               }
             }
@@ -135,8 +184,8 @@ unsigned runBogusControlFlow(Function &F, Module &M, GlobalVariable *OpaqueSeedG
 
     {
       IRBuilder<> JB(JunkBB);
-      LoadInst *JA = JB.CreateLoad(I64, OpaqueSeedGV, /*isVolatile=*/true, "kw.junk.a");
-      LoadInst *JBVal = JB.CreateLoad(I64, OpaqueSaltGV, /*isVolatile=*/true, "kw.junk.b");
+      LoadInst *JA = JB.CreateLoad(I64, OpaqueSeedGV, true, "kw.junk.a");
+      LoadInst *JBVal = JB.CreateLoad(I64, OpaqueSaltGV, true, "kw.junk.b");
       Value *C1 = ConstantInt::get(I64, nextRand(rng) | 1ULL);
       Value *C2 = ConstantInt::get(I64, nextRand(rng) | 1ULL);
       Value *Xor1 = JB.CreateXor(JA, C1, "kw.junk.x1");
@@ -151,23 +200,12 @@ unsigned runBogusControlFlow(Function &F, Module &M, GlobalVariable *OpaqueSeedG
     BB->getTerminator()->eraseFromParent();
     IRBuilder<> B(BB);
 
-    LoadInst *X = B.CreateLoad(I64, OpaqueSeedGV, /*isVolatile=*/true, "kw.op.x");
-    Value *X1 = insertOpaqueBarrier(B, M, X, "kw.op.x1");
-    Value *X2 = insertOpaqueBarrier(B, M, X, "kw.op.x2");
-    Value *XSq = B.CreateMul(X1, X1, "kw.op.xsq");
-    Value *XSqBar = insertOpaqueBarrier(B, M, XSq, "kw.op.xsqb");
-    Value *SumEven = B.CreateAdd(XSqBar, X2, "kw.op.sum");
-    Value *Term1 = B.CreateAnd(SumEven, ConstantInt::get(I64, 1), "kw.op.t1");
-
-    LoadInst *Y = B.CreateLoad(I64, OpaqueSaltGV, /*isVolatile=*/true, "kw.op.y");
-    Value *YOdd = B.CreateOr(Y, ConstantInt::get(I64, 1), "kw.op.odd");
-    Value *U1 = insertOpaqueBarrier(B, M, YOdd, "kw.op.u1");
-    Value *U2 = insertOpaqueBarrier(B, M, YOdd, "kw.op.u2");
-    Value *USq = B.CreateMul(U1, U2, "kw.op.usq");
-    Value *USqSub1 = B.CreateSub(USq, ConstantInt::get(I64, 1), "kw.op.usub");
-    Value *Term2 = B.CreateAnd(USqSub1, ConstantInt::get(I64, 7), "kw.op.t2");
-
+    unsigned f1 = static_cast<unsigned>(nextRand(rng) % 4u);
+    unsigned f2 = (f1 + 1u + static_cast<unsigned>(nextRand(rng) % 3u)) % 4u;
+    Value *Term1 = emitZeroInvariant(B, M, OpaqueSeedGV, OpaqueSaltGV, f1);
+    Value *Term2 = emitZeroInvariant(B, M, OpaqueSeedGV, OpaqueSaltGV, f2);
     Value *Combined = B.CreateOr(Term1, Term2, "kw.op.comb");
+
     if ((nextRand(rng) & 1) == 0) {
       Value *Cond = B.CreateICmpEQ(Combined, ConstantInt::get(I64, 0), "kw.op.true");
       B.CreateCondBr(Cond, BodyBB, JunkBB);
@@ -181,4 +219,4 @@ unsigned runBogusControlFlow(Function &F, Module &M, GlobalVariable *OpaqueSeedG
   return Added;
 }
 
-} // namespace kiwi_llvm
+}

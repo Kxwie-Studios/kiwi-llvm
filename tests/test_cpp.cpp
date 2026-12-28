@@ -7,8 +7,6 @@
 #define KIWI_NOINLINE __attribute__((noinline))
 #define KIWI_OBF __attribute__((annotate("kiwi_obf")))
 
-// Runs at default C++ static init priority (65535) to verify kiwi-llvm's priority-101
-// string decryption constructor has already decrypted the literal.
 static std::string g_banner = "KIWI_CPP_GLOBAL_CTOR_SECRET_4412";
 
 template <typename T>
@@ -20,8 +18,6 @@ KIWI_NOINLINE static T comdat_accumulate(const std::vector<T> &items, T salt) {
   return acc;
 }
 
-// Uses C++ exceptions (invoke/landingpad) to verify CFG passes cleanly skip EH functions
-// while constant blinding and MBA still run safely without breaking unwinding.
 KIWI_NOINLINE KIWI_OBF static int checked_divide_sum(int a, int b) {
   try {
     if (b == 0) {

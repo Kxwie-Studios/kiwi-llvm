@@ -25,26 +25,19 @@ unsigned runBasicBlockSplitting(Function &F, unsigned maxSplits, std::mt19937_64
 
   for (BasicBlock *BB : InitialBlocks) {
     std::vector<Instruction *> Candidates;
-    bool PastPrologue = (&F.getEntryBlock() != BB);
-
     for (Instruction &I : *BB) {
       if (I.isTerminator()) break;
       if (isa<PHINode>(&I) || isa<AllocaInst>(&I)) continue;
       if (I.isDebugOrPseudoInst() || I.isLifetimeStartOrEnd()) continue;
-      if (!PastPrologue) {
-        PastPrologue = true;
-      }
       Candidates.push_back(&I);
     }
 
-    // Require enough instructions so every resulting sub-block does real work.
     if (Candidates.size() < 4) continue;
 
     unsigned Allowed = static_cast<unsigned>((Candidates.size() - 1) / 2);
     unsigned NumSplits = std::min(maxSplits, Allowed);
     if (NumSplits == 0) continue;
 
-    // Choose monotonically increasing split indices spaced across Candidates[1..N-1].
     std::vector<size_t> SplitIndices;
     SplitIndices.reserve(NumSplits);
     size_t Stride = Candidates.size() / (NumSplits + 1);
@@ -60,7 +53,6 @@ unsigned runBasicBlockSplitting(Function &F, unsigned maxSplits, std::mt19937_64
       Cursor = Idx + Stride;
     }
 
-    // Split back-to-front so earlier Instruction pointers remain inside BB.
     for (auto It = SplitIndices.rbegin(); It != SplitIndices.rend(); ++It) {
       Instruction *SplitInst = Candidates[*It];
       if (SplitInst->getParent() == BB && SplitInst != BB->getTerminator()) {
@@ -73,4 +65,4 @@ unsigned runBasicBlockSplitting(Function &F, unsigned maxSplits, std::mt19937_64
   return TotalSplits;
 }
 
-} // namespace kiwi_llvm
+}

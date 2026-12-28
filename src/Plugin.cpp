@@ -17,6 +17,13 @@ using namespace kiwi_llvm;
 
 namespace {
 
+static void countIrSize(const Function &F, unsigned &Blocks, unsigned &Insts) {
+  for (const BasicBlock &BB : F) {
+    ++Blocks;
+    Insts += static_cast<unsigned>(BB.size());
+  }
+}
+
 struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
   std::optional<PassMask> OverrideMask;
 
@@ -31,8 +38,8 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
 
     std::mt19937_64 modRng(Cfg.seed);
     PassStats Stats{};
+    Stats.seed = Cfg.seed;
 
-    // Snapshot existing functions before string encryption adds its constructor helper.
     std::vector<Function *> InitialFunctions;
     for (Function &F : M) {
       if (!F.isDeclaration() && !F.empty()) {
@@ -42,22 +49,24 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
 
     bool Modified = false;
 
-    // Module-level pass: String Encryption (runs before function CFG passes).
     if (Cfg.passes.str) {
-      unsigned Encrypted = runStringEncryption(M, Cfg, modRng);
-      Stats.stringsEncrypted += Encrypted;
-      if (Encrypted > 0) Modified = true;
+      StringEncryptResult StrRes = runStringEncryption(M, Cfg, modRng);
+      Stats.stringsStack += StrRes.stackEncrypted;
+      Stats.stringsCtor += StrRes.ctorEncrypted;
+      if (StrRes.total() > 0) Modified = true;
     }
 
     Type *I64 = Type::getInt64Ty(M.getContext());
     const uint64_t opaqueSeedInit = nextRand(modRng) | 1ULL;
     const uint64_t opaqueSaltInit = nextRand(modRng) | 1ULL;
     const uint64_t ibrKeyInit = nextRand(modRng) | 1ULL;
+    const uint64_t icallKeyInit = nextRand(modRng) | 1ULL;
     const uint64_t constShareInit = nextRand(modRng) | 1ULL;
 
     GlobalVariable *OpaqueSeedGV = nullptr;
     GlobalVariable *OpaqueSaltGV = nullptr;
     GlobalVariable *IbrKeyGV = nullptr;
+    GlobalVariable *IcallKeyGV = nullptr;
     GlobalVariable *ConstShareGV = nullptr;
 
     auto ensureGlobals = [&]() {
@@ -65,9 +74,12 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
         OpaqueSeedGV = getOrCreateObfGlobal(M, I64, opaqueSeedInit, "kw.llvm.opaque.seed");
         OpaqueSaltGV = getOrCreateObfGlobal(M, I64, opaqueSaltInit, "kw.llvm.opaque.salt");
         IbrKeyGV = getOrCreateObfGlobal(M, I64, ibrKeyInit, "kw.llvm.ibr.key");
+        IcallKeyGV = getOrCreateObfGlobal(M, I64, icallKeyInit, "kw.llvm.icall.key");
         ConstShareGV = getOrCreateObfGlobal(M, I64, constShareInit, "kw.llvm.const.share");
       }
     };
+
+    std::vector<Function *> IndirectCallTargets;
 
     for (Function *FPtr : InitialFunctions) {
       Function &F = *FPtr;
@@ -78,12 +90,15 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
       if (!Active.anyFunctionPass()) continue;
 
       ensureGlobals();
+      countIrSize(F, Stats.blocksBefore, Stats.instsBefore);
       std::mt19937_64 funcRng(splitmix64(Cfg.seed ^ fnv1a64(F.getName())));
 
       bool FuncModified = false;
 
-      // Ordered function pipeline:
-      //   split -> bcf -> cff -> ibr -> constBlind -> mba (LAST)
+      if (Active.icall) {
+        IndirectCallTargets.push_back(&F);
+      }
+
       bool CfgSafe = (Active.split || Active.bcf || Active.cff || Active.ibr) &&
                      prepareAndValidateForCFG(F);
 
@@ -100,7 +115,8 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
           if (Added > 0) FuncModified = true;
         }
         if (Active.cff) {
-          if (runControlFlowFlattening(F, M, OpaqueSeedGV, funcRng)) {
+          if (runControlFlowFlattening(F, M, OpaqueSeedGV, OpaqueSaltGV, Cfg.cffDecoyStates,
+                                       funcRng)) {
             ++Stats.functionsFlattened;
             FuncModified = true;
           }
@@ -125,6 +141,8 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
         if (Subs > 0) FuncModified = true;
       }
 
+      countIrSize(F, Stats.blocksAfter, Stats.instsAfter);
+
       if (FuncModified) {
         F.addFnAttr("kiwi.obfuscated");
         ++Stats.functionsObfuscated;
@@ -132,8 +150,19 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
       }
     }
 
+    if (!IndirectCallTargets.empty()) {
+      ensureGlobals();
+      unsigned Rewritten =
+          runIndirectCalls(M, IndirectCallTargets, IcallKeyGV, icallKeyInit, modRng);
+      Stats.indirectCalls += Rewritten;
+      if (Rewritten > 0) Modified = true;
+    }
+
     if (Cfg.printStats) {
       Stats.print(M.getModuleIdentifier());
+    }
+    if (!Cfg.reportPath.empty()) {
+      Stats.writeJsonReport(Cfg.reportPath, M.getModuleIdentifier());
     }
 
     return Modified ? PreservedAnalyses::none() : PreservedAnalyses::all();
@@ -165,6 +194,10 @@ static bool registerNamedPass(StringRef Name, ModulePassManager &MPM) {
     MPM.addPass(KiwiLlvmModulePass(parsePassList("ibr")));
     return true;
   }
+  if (Name == "kiwi-icall") {
+    MPM.addPass(KiwiLlvmModulePass(parsePassList("icall")));
+    return true;
+  }
   if (Name == "kiwi-const") {
     MPM.addPass(KiwiLlvmModulePass(parsePassList("const")));
     return true;
@@ -181,7 +214,7 @@ static bool shouldSkipO0() {
   return Raw && Raw[0] == '1';
 }
 
-} // namespace
+}
 
 #if defined(_WIN32)
 #define KIWI_PLUGIN_EXPORT __declspec(dllexport)
@@ -215,7 +248,6 @@ extern "C" KIWI_PLUGIN_EXPORT ::llvm::PassPluginLibraryInfo llvmGetPassPluginInf
                 });
 #endif
 
-            // Hook post-link FullLTO so link-time passes finish before obfuscation.
             PB.registerFullLinkTimeOptimizationLastEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel Level) {
                   if (Level == OptimizationLevel::O0 && shouldSkipO0()) return;

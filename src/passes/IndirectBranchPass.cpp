@@ -15,10 +15,6 @@ using namespace llvm;
 
 namespace kiwi_llvm {
 
-// PIC/PIE-safe indirect branching: stores per-function BlockAddress entries in a shuffled
-// internal jump table and computes each branch's table index at runtime through a volatile
-// key + inline-asm barrier, preserving exact IR CFG predecessor/successor edges so PHIs
-// and SSA dominance stay valid even when run standalone without CFF.
 unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
                               uint64_t IbrKeyInit, std::mt19937_64 &rng) {
   if (F.hasComdat() || !F.hasExactDefinition()) return 0;
@@ -37,7 +33,6 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
     bool Eligible = true;
     for (unsigned i = 0; i < Br->getNumSuccessors(); ++i) {
       BasicBlock *Succ = Br->getSuccessor(i);
-      // LLVM forbids taking blockaddress of a function's entry block or EH pads.
       if (Succ == Entry || Succ->isEHPad()) {
         Eligible = false;
         break;
@@ -60,13 +55,10 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
   Type *I32 = Type::getInt32Ty(Ctx);
   Type *I64 = Type::getInt64Ty(Ctx);
 
-  // Add a decoy unreachable block as a second destination for unconditional indirectbr
-  // sites so CodeGen cannot collapse single-successor indirectbr back to a direct jump.
   BasicBlock *TrapBB = BasicBlock::Create(Ctx, "kw.ibr.trap", &F);
   new UnreachableInst(Ctx, TrapBB);
   Targets.push_back(TrapBB);
 
-  // Shuffle jump table slots deterministically.
   for (size_t i = Targets.size() - 1; i > 0; --i) {
     size_t j = static_cast<size_t>(nextRand(rng) % (i + 1));
     std::swap(Targets[i], Targets[j]);
@@ -86,7 +78,7 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
   ArrayType *ArrTy = ArrayType::get(PtrTy, TableElems.size());
   Constant *ArrInit = ConstantArray::get(ArrTy, TableElems);
   std::string TableName = "kw.ibr.tbl." + toHex64(fnv1a64(F.getName()) ^ nextRand(rng));
-  auto *TableGV = new GlobalVariable(M, ArrTy, /*isConstant=*/false, GlobalValue::InternalLinkage,
+  auto *TableGV = new GlobalVariable(M, ArrTy, false, GlobalValue::InternalLinkage,
                                      ArrInit, TableName);
   TableGV->setAlignment(Align(8));
 
@@ -99,7 +91,7 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
     uint32_t SiteSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
     uint32_t Mask32 = BaseKey32 + SiteSalt;
 
-    LoadInst *RawKey = B.CreateLoad(I64, IbrKeyGV, /*isVolatile=*/true, "kw.ibr.k64");
+    LoadInst *RawKey = B.CreateLoad(I64, IbrKeyGV, true, "kw.ibr.k64");
     Value *BarKey = insertOpaqueBarrier(B, M, RawKey, "kw.ibr.kbar");
     Value *Key32 = B.CreateTrunc(BarKey, I32, "kw.ibr.k32");
     Value *KeyMixed = B.CreateAdd(Key32, ConstantInt::get(I32, SiteSalt), "kw.ibr.kmix");
@@ -140,4 +132,4 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
   return Converted;
 }
 
-} // namespace kiwi_llvm
+}

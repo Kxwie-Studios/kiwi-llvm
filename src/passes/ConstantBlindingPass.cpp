@@ -63,7 +63,7 @@ unsigned runConstantBlinding(Function &F, Module &M, GlobalVariable *ConstShareG
     Type *Ty = S.CI->getType();
     bool is32 = Ty->isIntegerTy(32);
 
-    LoadInst *RawShare = B.CreateLoad(I64, ConstShareGV, /*isVolatile=*/true, "kw.cb.sh");
+    LoadInst *RawShare = B.CreateLoad(I64, ConstShareGV, true, "kw.cb.sh");
     Value *BarShare64 = insertOpaqueBarrier(B, M, RawShare, "kw.cb.bar");
     Value *ShareVal = is32 ? B.CreateTrunc(BarShare64, I32, "kw.cb.s32") : BarShare64;
 
@@ -71,27 +71,30 @@ unsigned runConstantBlinding(Function &F, Module &M, GlobalVariable *ConstShareG
     uint64_t shareNum = ShareInit64 & mask;
     uint64_t cVal = S.CI->getZExtValue() & mask;
     uint64_t siteSalt = (nextRand(rng) | 1ULL) & mask;
-    unsigned variant = static_cast<unsigned>(nextRand(rng) % 3u);
+    unsigned variant = static_cast<unsigned>(nextRand(rng) % 4u);
 
     Value *Decoded = nullptr;
     if (variant == 0) {
-      // (Share + siteSalt) ^ (C ^ (Share + siteSalt))
       uint64_t mixed = (shareNum + siteSalt) & mask;
       uint64_t encoded = (cVal ^ mixed) & mask;
       Value *Key = B.CreateAdd(ShareVal, ConstantInt::get(Ty, siteSalt), "kw.cb.k");
       Decoded = B.CreateXor(Key, ConstantInt::get(Ty, encoded), "kw.cb.v");
     } else if (variant == 1) {
-      // (C + (Share ^ siteSalt)) - (Share ^ siteSalt)
       uint64_t mixed = (shareNum ^ siteSalt) & mask;
       uint64_t encoded = (cVal + mixed) & mask;
       Value *Key = B.CreateXor(ShareVal, ConstantInt::get(Ty, siteSalt), "kw.cb.k");
       Decoded = B.CreateSub(ConstantInt::get(Ty, encoded), Key, "kw.cb.v");
-    } else {
-      // (Share ^ siteSalt) + (C - (Share ^ siteSalt))
+    } else if (variant == 2) {
       uint64_t mixed = (shareNum ^ siteSalt) & mask;
       uint64_t encoded = (cVal - mixed) & mask;
       Value *Key = B.CreateXor(ShareVal, ConstantInt::get(Ty, siteSalt), "kw.cb.k");
       Decoded = B.CreateAdd(Key, ConstantInt::get(Ty, encoded), "kw.cb.v");
+    } else {
+      uint64_t mulA = (nextRand(rng) | 1ULL) & mask;
+      uint64_t invA = modInv64(mulA) & mask;
+      uint64_t encC = ((cVal * mulA) + shareNum) & mask;
+      Value *SubV = B.CreateSub(ConstantInt::get(Ty, encC), ShareVal, "kw.cb.asub");
+      Decoded = B.CreateMul(SubV, ConstantInt::get(Ty, invA), "kw.cb.v");
     }
 
     S.Inst->setOperand(S.OpIdx, Decoded);
@@ -100,4 +103,4 @@ unsigned runConstantBlinding(Function &F, Module &M, GlobalVariable *ConstShareG
   return static_cast<unsigned>(worklist.size());
 }
 
-} // namespace kiwi_llvm
+}

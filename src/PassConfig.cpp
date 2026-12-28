@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <fstream>
 #include <random>
 
 using namespace llvm;
@@ -53,7 +54,7 @@ static std::vector<std::string> splitCsvEnv(const char *Name) {
   const char *Raw = std::getenv(Name);
   if (!Raw || Raw[0] == '\0') return Out;
   SmallVector<StringRef, 16> Parts;
-  StringRef(Raw).split(Parts, ',', -1, /*KeepEmpty=*/false);
+  StringRef(Raw).split(Parts, ',', -1, false);
   for (StringRef P : Parts) {
     StringRef Trimmed = P.trim();
     if (!Trimmed.empty()) {
@@ -63,8 +64,6 @@ static std::vector<std::string> splitCsvEnv(const char *Name) {
   return Out;
 }
 
-// Simple wildcard matcher supporting '*' (matches any substring) or substring match
-// when no '*' is present.
 static bool matchesPattern(StringRef Text, StringRef Pattern) {
   if (Pattern.empty()) return false;
   if (!Pattern.contains('*')) {
@@ -121,7 +120,25 @@ static bool isRuntimeOrCompilerHelper(StringRef Name) {
   return false;
 }
 
-} // namespace
+static std::string escapeJson(StringRef S) {
+  std::string Out;
+  Out.reserve(S.size() + 8);
+  for (char C : S) {
+    if (C == '"' || C == '\\') {
+      Out.push_back('\\');
+      Out.push_back(C);
+    } else if (C == '\n') {
+      Out += "\\n";
+    } else if (C == '\r') {
+      Out += "\\r";
+    } else if (static_cast<unsigned char>(C) >= 0x20) {
+      Out.push_back(C);
+    }
+  }
+  return Out;
+}
+
+}
 
 PassMask parsePassList(StringRef Spec) {
   PassMask M{};
@@ -130,17 +147,18 @@ PassMask parsePassList(StringRef Spec) {
   M.bcf = false;
   M.cff = false;
   M.ibr = false;
+  M.icall = false;
   M.constBlind = false;
   M.mba = false;
 
   SmallVector<StringRef, 16> Parts;
-  Spec.split(Parts, ',', -1, /*KeepEmpty=*/false);
+  Spec.split(Parts, ',', -1, false);
   for (StringRef Raw : Parts) {
     std::string Tok = toLowerTrim(Raw);
     if (Tok == "all") {
-      M.split = M.str = M.bcf = M.cff = M.ibr = M.constBlind = M.mba = true;
+      M.split = M.str = M.bcf = M.cff = M.ibr = M.icall = M.constBlind = M.mba = true;
     } else if (Tok == "none") {
-      M.split = M.str = M.bcf = M.cff = M.ibr = M.constBlind = M.mba = false;
+      M.split = M.str = M.bcf = M.cff = M.ibr = M.icall = M.constBlind = M.mba = false;
     } else if (Tok == "split" || Tok == "bbsplit") {
       M.split = true;
     } else if (Tok == "str" || Tok == "string" || Tok == "strings") {
@@ -151,6 +169,8 @@ PassMask parsePassList(StringRef Spec) {
       M.cff = true;
     } else if (Tok == "ibr" || Tok == "indbr" || Tok == "indirect") {
       M.ibr = true;
+    } else if (Tok == "icall" || Tok == "indcall") {
+      M.icall = true;
     } else if (Tok == "const" || Tok == "constblind" || Tok == "cb") {
       M.constBlind = true;
     } else if (Tok == "mba" || Tok == "sub") {
@@ -163,7 +183,6 @@ PassMask parsePassList(StringRef Spec) {
 PassConfig PassConfig::fromEnvironment(const Module &M) {
   PassConfig Cfg;
 
-  // Deterministic seed support: KIWI_LLVM_SEED (with KIWI_OLLVM_SEED fallback).
   const char *SeedEnv = std::getenv("KIWI_LLVM_SEED");
   if (!SeedEnv || SeedEnv[0] == '\0') {
     SeedEnv = std::getenv("KIWI_OLLVM_SEED");
@@ -178,7 +197,6 @@ PassConfig PassConfig::fromEnvironment(const Module &M) {
     Cfg.seed = splitmix64(R ^ IdHash ^ fnv1a64(M.getName()));
   }
 
-  // Preset baseline.
   if (const char *PresetEnv = std::getenv("KIWI_LLVM_PRESET")) {
     std::string P = toLowerTrim(PresetEnv);
     if (P == "light") {
@@ -186,10 +204,12 @@ PassConfig PassConfig::fromEnvironment(const Module &M) {
       Cfg.mbaDensity = 50;
       Cfg.mbaDepth = 1;
       Cfg.maxConstSites = 48;
+      Cfg.cffDecoyStates = 0;
     } else if (P == "strong") {
       Cfg.passes = parsePassList("all");
       Cfg.splitCount = 3;
       Cfg.bcfProb = 85;
+      Cfg.cffDecoyStates = 5;
       Cfg.mbaDensity = 100;
       Cfg.mbaDepth = 2;
       Cfg.maxConstSites = 160;
@@ -198,14 +218,12 @@ PassConfig PassConfig::fromEnvironment(const Module &M) {
     }
   }
 
-  // Explicit pass override.
   if (const char *PassesEnv = std::getenv("KIWI_LLVM_PASSES")) {
     if (PassesEnv[0] != '\0') {
       Cfg.passes = parsePassList(PassesEnv);
     }
   }
 
-  // Target selection mode & patterns.
   Cfg.includePatterns = splitCsvEnv("KIWI_LLVM_INCLUDE");
   Cfg.excludePatterns = splitCsvEnv("KIWI_LLVM_EXCLUDE");
 
@@ -222,8 +240,18 @@ PassConfig PassConfig::fromEnvironment(const Module &M) {
     Cfg.mode = TargetMode::Filter;
   }
 
+  if (const char *StrModeEnv = std::getenv("KIWI_LLVM_STR_MODE")) {
+    std::string S = toLowerTrim(StrModeEnv);
+    if (S == "ctor" || S == "global") {
+      Cfg.stackStrings = false;
+    } else if (S == "stack" || S == "hybrid") {
+      Cfg.stackStrings = true;
+    }
+  }
+
   parseUnsignedEnv("KIWI_LLVM_SPLIT_NUM", Cfg.splitCount, 1, 8);
   parseUnsignedEnv("KIWI_LLVM_BCF_PROB", Cfg.bcfProb, 0, 100);
+  parseUnsignedEnv("KIWI_LLVM_CFF_DECOYS", Cfg.cffDecoyStates, 0, 12);
   parseUnsignedEnv("KIWI_LLVM_MBA_DENSITY", Cfg.mbaDensity, 0, 100);
   parseUnsignedEnv("KIWI_LLVM_MBA_DEPTH", Cfg.mbaDepth, 1, 2);
   parseUnsignedEnv("KIWI_LLVM_MAX_CONST", Cfg.maxConstSites, 0, 512);
@@ -232,6 +260,12 @@ PassConfig PassConfig::fromEnvironment(const Module &M) {
   Cfg.encryptAllStrings = parseBoolEnv("KIWI_LLVM_STR_ALL", false);
   Cfg.skipO0 = parseBoolEnv("KIWI_LLVM_SKIP_O0", false);
   Cfg.printStats = parseBoolEnv("KIWI_LLVM_STATS", false);
+
+  if (const char *RepEnv = std::getenv("KIWI_LLVM_REPORT")) {
+    if (RepEnv[0] != '\0') {
+      Cfg.reportPath = RepEnv;
+    }
+  }
 
   Cfg.scanModuleAnnotations(M);
   return Cfg;
@@ -326,13 +360,40 @@ PassMask PassConfig::effectivePassesFor(const Function &F) const {
 void PassStats::print(StringRef ModuleId) const {
   errs() << "[kiwi-llvm] module=" << ModuleId
          << " funcs=" << functionsObfuscated << "/" << functionsVisited
+         << " bb=" << blocksBefore << "->" << blocksAfter
+         << " inst=" << instsBefore << "->" << instsAfter
          << " split=" << blocksSplit
-         << " str=" << stringsEncrypted
+         << " str=" << stringsStack << "s+" << stringsCtor << "c"
          << " bcf=" << bcfBlocksAdded
          << " cff=" << functionsFlattened
          << " ibr=" << indirectBranches
+         << " icall=" << indirectCalls
          << " const=" << constantsBlinded
          << " mba=" << mbaSubstitutions << "\n";
 }
 
-} // namespace kiwi_llvm
+void PassStats::writeJsonReport(StringRef Path, StringRef ModuleId) const {
+  std::ofstream Out(Path.str(), std::ios::out | std::ios::trunc);
+  if (!Out.is_open()) return;
+  Out << "{\n"
+      << "  \"module\": \"" << escapeJson(ModuleId) << "\",\n"
+      << "  \"seed\": \"0x" << toHex64(seed) << "\",\n"
+      << "  \"functions_visited\": " << functionsVisited << ",\n"
+      << "  \"functions_obfuscated\": " << functionsObfuscated << ",\n"
+      << "  \"blocks_before\": " << blocksBefore << ",\n"
+      << "  \"blocks_after\": " << blocksAfter << ",\n"
+      << "  \"instructions_before\": " << instsBefore << ",\n"
+      << "  \"instructions_after\": " << instsAfter << ",\n"
+      << "  \"blocks_split\": " << blocksSplit << ",\n"
+      << "  \"strings_stack\": " << stringsStack << ",\n"
+      << "  \"strings_ctor\": " << stringsCtor << ",\n"
+      << "  \"bcf_blocks\": " << bcfBlocksAdded << ",\n"
+      << "  \"functions_flattened\": " << functionsFlattened << ",\n"
+      << "  \"indirect_branches\": " << indirectBranches << ",\n"
+      << "  \"indirect_calls\": " << indirectCalls << ",\n"
+      << "  \"constants_blinded\": " << constantsBlinded << ",\n"
+      << "  \"mba_substitutions\": " << mbaSubstitutions << "\n"
+      << "}\n";
+}
+
+}
