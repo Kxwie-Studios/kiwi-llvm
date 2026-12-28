@@ -38,7 +38,10 @@ grep -q "kw.icall.tbl." "$TMPDIR/c_kiwi-obf.ll"
 grep -q "kw.mba." "$TMPDIR/c_kiwi-obf.ll"
 grep -q "__kiwi_str_stack_dec_" "$TMPDIR/c_kiwi-obf.ll"
 grep -q "__kiwi_str_wipe_" "$TMPDIR/c_kiwi-obf.ll"
-grep -q "__kiwi_str_init_" "$TMPDIR/c_kiwi-obf.ll"
+grep -q "__kiwi_str_init_" "$TMPDIR/cpp_kiwi-obf.ll"
+KIWI_LLVM_SEED=202604 KIWI_LLVM_STR_MODE=ctor "$OPT" -load-pass-plugin="$PLUGIN" \
+  -passes="verify,kiwi-str,verify" -S "$TMPDIR/c_base.ll" -o "$TMPDIR/c_str_ctor.ll"
+grep -q "__kiwi_str_init_" "$TMPDIR/c_str_ctor.ll"
 echo "[ok] IR contains CFF+decoys, indirectbr, indirect call table, MBA, stack-wipe strings, and ctor strings"
 
 KIWI_LLVM_SEED=202604 KIWI_LLVM_REPORT="$TMPDIR/report.json" "$OPT" -load-pass-plugin="$PLUGIN" \
