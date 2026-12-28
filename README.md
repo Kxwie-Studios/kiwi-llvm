@@ -1,11 +1,11 @@
 <div align="center">
   <img src="./logo.svg" width="80" height="80" alt="kiwi-llvm logo" />
   <h1>kiwi-llvm</h1>
-  <p><strong>Modular LLVM 18-21 New Pass Manager obfuscation plugin for C, C++, and Rust</strong></p>
+  <p><strong>Modular LLVM 18-23 New Pass Manager obfuscation plugin for C, C++, and Rust</strong></p>
   <p>
     <a href="https://github.com/Kxwie-Studios/kiwi-llvm/releases/latest"><img src="https://img.shields.io/github/v/release/Kxwie-Studios/kiwi-llvm?style=flat-square" alt="Release" /></a>
     <a href="https://github.com/Kxwie-Studios/kiwi-llvm/actions"><img src="https://img.shields.io/github/actions/workflow/status/Kxwie-Studios/kiwi-llvm/ci.yml?branch=main&style=flat-square" alt="CI" /></a>
-    <a href="#build"><img src="https://img.shields.io/badge/LLVM-18%20|%2019%20|%2020%20|%2021-informational?style=flat-square" alt="LLVM 18-21" /></a>
+    <a href="#build"><img src="https://img.shields.io/badge/LLVM-18%20|%2019%20|%2020%20|%2023-informational?style=flat-square" alt="LLVM 18-23" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT" /></a>
   </p>
   <p>
@@ -95,7 +95,7 @@ void diagnostic_log(const char *msg) { ... }
 
 ## Build
 
-Requires CMake 3.20+, Ninja or Make, and LLVM development headers (`18`, `19`, `20`, or `21`).
+Requires CMake 3.20+, Ninja or Make, and LLVM development headers (`18` through `23`).
 
 ```bash
 cmake -S . -B build -G Ninja \
