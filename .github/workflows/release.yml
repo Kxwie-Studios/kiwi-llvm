@@ -71,6 +71,7 @@ jobs:
           export SDKROOT
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="${LLVM_PREFIX}/bin/clang" \
             -DCMAKE_CXX_COMPILER="${LLVM_PREFIX}/bin/clang++" \
             -DLLVM_DIR="${LLVM_PREFIX}/lib/cmake/llvm"
           cmake --build build -j
