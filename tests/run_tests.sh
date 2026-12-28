@@ -127,8 +127,11 @@ if [ "$(wc -l < "$TMPDIR/multi.jsonl" | tr -d ' ')" -ne 2 ]; then
   echo "FAIL: JSONL multi-TU report expected 2 lines" >&2
   exit 1
 fi
-cmp -s "$TMPDIR/det_a.ll" "$TMPDIR/det_b.ll"
-if cmp -s "$TMPDIR/det_a.ll" "$TMPDIR/det_c.ll"; then
+grep -v '^; ModuleID' "$TMPDIR/det_a.ll" > "$TMPDIR/det_a.norm.ll"
+grep -v '^; ModuleID' "$TMPDIR/det_b.ll" > "$TMPDIR/det_b.norm.ll"
+grep -v '^; ModuleID' "$TMPDIR/det_c.ll" > "$TMPDIR/det_c.norm.ll"
+cmp -s "$TMPDIR/det_a.norm.ll" "$TMPDIR/det_b.norm.ll"
+if cmp -s "$TMPDIR/det_a.norm.ll" "$TMPDIR/det_c.norm.ll"; then
   echo "FAIL: distinct KIWI_LLVM_SEED values produced identical IR" >&2
   exit 1
 fi

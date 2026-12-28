@@ -84,7 +84,7 @@ bool supportsRegAsmBarrierForType(const Module &M, Type *Ty) {
     return false;
   }
   unsigned Bits = Ty->getIntegerBitWidth();
-  unsigned PtrBits = TT.getArchPointerBitWidth();
+  unsigned PtrBits = M.getDataLayout().getPointerSizeInBits(0);
   if (PtrBits == 0) PtrBits = 64;
   return Bits >= 8 && Bits <= PtrBits;
 }
