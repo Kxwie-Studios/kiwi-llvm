@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PLUGIN="${1:?usage: run_tests.sh <path/to/libKiwiLlvmPass.{so,dylib}> [clang] [clang++] [opt]}"
+PLUGIN="${1:?usage: run_tests.sh <path/to/libKiwiLlvmPass.so|.dylib> [clang] [clang++] [opt]}"
 CLANG="${2:-clang}"
 CLANGXX="${3:-clang++}"
 OPT="${4:-opt}"
