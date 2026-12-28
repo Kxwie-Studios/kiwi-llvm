@@ -238,7 +238,7 @@ PassConfig PassConfig::fromEnvironment(const Module &M) {
 }
 
 void PassConfig::scanModuleAnnotations(const Module &M) {
-  SmallPtrSet<const Constant *, 64> Visited;
+  SmallPtrSet<const Constant *, 32> Visited;
 
   auto protectMetaGlobal = [&](StringRef Name) {
     if (const GlobalVariable *GV = M.getNamedGlobal(Name)) {

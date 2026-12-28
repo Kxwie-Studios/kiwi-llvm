@@ -57,7 +57,7 @@ struct PassConfig {
   llvm::SmallPtrSet<const llvm::Function *, 32> annotatedInclude;
   llvm::SmallPtrSet<const llvm::Function *, 32> annotatedExclude;
   llvm::DenseMap<const llvm::Function *, PassMask> functionPassOverrides;
-  llvm::SmallPtrSet<const llvm::GlobalVariable *, 64> protectedGlobals;
+  llvm::SmallPtrSet<const llvm::GlobalVariable *, 32> protectedGlobals;
 
   static PassConfig fromEnvironment(const llvm::Module &M);
   void scanModuleAnnotations(const llvm::Module &M);
