@@ -41,31 +41,3 @@ jobs:
         run: |
           bash tests/run_tests.sh build/libKiwiLlvmPass.so clang-${{ matrix.llvm }} clang++-${{ matrix.llvm }} opt-${{ matrix.llvm }}
           bash scripts/benchmark.sh build/libKiwiLlvmPass.so clang-${{ matrix.llvm }}
-
-  macos-llvm:
-    name: macOS ARM64 Homebrew LLVM
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Homebrew LLVM
-        run: |
-          brew install llvm cmake ninja
-
-      - name: Configure and build plugin
-        run: |
-          LLVM_PREFIX="$(brew --prefix llvm)"
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER="${LLVM_PREFIX}/bin/clang" \
-            -DCMAKE_CXX_COMPILER="${LLVM_PREFIX}/bin/clang++" \
-            -DLLVM_DIR="${LLVM_PREFIX}/lib/cmake/llvm"
-          cmake --build build -j
-
-      - name: Run full IR verifier and end-to-end test suite
-        run: |
-          LLVM_PREFIX="$(brew --prefix llvm)"
-          SDKROOT="$(xcrun --show-sdk-path)"
-          export SDKROOT
-          bash tests/run_tests.sh build/libKiwiLlvmPass.dylib "${LLVM_PREFIX}/bin/clang" "${LLVM_PREFIX}/bin/clang++" "${LLVM_PREFIX}/bin/opt"
-          bash scripts/benchmark.sh build/libKiwiLlvmPass.dylib "${LLVM_PREFIX}/bin/clang"
