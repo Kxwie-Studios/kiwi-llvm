@@ -16,6 +16,10 @@
 #include <random>
 #include <vector>
 
+#ifndef KIWI_LLVM_VERSION
+#define KIWI_LLVM_VERSION "v1.1.0"
+#endif
+
 using namespace llvm;
 using namespace kiwi_llvm;
 
@@ -30,12 +34,14 @@ static void countIrSize(const Function &F, unsigned &Blocks, unsigned &Insts) {
 
 struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
   std::optional<PassMask> OverrideMask;
+  bool AtO0 = false;
 
   KiwiLlvmModulePass() = default;
+  explicit KiwiLlvmModulePass(bool IsO0) : AtO0(IsO0) {}
   explicit KiwiLlvmModulePass(PassMask Mask) : OverrideMask(Mask) {}
 
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
-    PassConfig Cfg = PassConfig::fromEnvironment(M);
+    PassConfig Cfg = PassConfig::fromEnvironment(M, AtO0);
     if (OverrideMask.has_value()) {
       Cfg.passes = *OverrideMask;
     }
@@ -53,8 +59,19 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
 
     bool Modified = false;
 
-    if (Cfg.passes.str) {
-      StringEncryptResult StrRes = runStringEncryption(M, Cfg, modRng);
+    bool AnyStrEnabled = Cfg.passes.str;
+    if (!OverrideMask.has_value() && !AnyStrEnabled) {
+      for (const auto &KV : Cfg.functionPassOverrides) {
+        if (KV.second.str) {
+          AnyStrEnabled = true;
+          break;
+        }
+      }
+    }
+
+    if (AnyStrEnabled) {
+      StringEncryptResult StrRes =
+          runStringEncryption(M, Cfg, OverrideMask.has_value(), modRng);
       Stats.stringsStack += StrRes.stackEncrypted;
       Stats.stringsCtor += StrRes.ctorEncrypted;
       if (StrRes.total() > 0) Modified = true;
@@ -83,6 +100,13 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
       }
     };
 
+    struct TargetEntry {
+      Function *Fn;
+      PassMask Active;
+      bool Modified;
+    };
+
+    std::vector<TargetEntry> Eligible;
     std::vector<Function *> IndirectCallTargets;
 
     for (Function *FPtr : InitialFunctions) {
@@ -95,78 +119,112 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
 
       ensureGlobals();
       countIrSize(F, Stats.blocksBefore, Stats.instsBefore);
-      std::mt19937_64 funcRng(splitmix64(Cfg.seed ^ fnv1a64(F.getName())));
-
-      bool FuncModified = false;
-
+      Eligible.push_back({&F, Active, false});
       if (Active.icall) {
         IndirectCallTargets.push_back(&F);
       }
+    }
 
+    for (TargetEntry &Entry : Eligible) {
+      Function &F = *Entry.Fn;
+      const PassMask &Active = Entry.Active;
+      std::mt19937_64 funcRng(splitmix64(Cfg.seed ^ fnv1a64(F.getName())));
+
+      bool CfgPrepModified = false;
       bool CfgSafe = (Active.split || Active.bcf || Active.cff || Active.ibr) &&
-                     prepareAndValidateForCFG(F);
+                     prepareAndValidateForCFG(F, CfgPrepModified);
+      if (CfgPrepModified) {
+        Entry.Modified = true;
+        Modified = true;
+      }
 
       if (CfgSafe) {
         if (Active.split) {
           unsigned Splits = runBasicBlockSplitting(F, Cfg.splitCount, funcRng);
           Stats.blocksSplit += Splits;
-          if (Splits > 0) FuncModified = true;
+          if (Splits > 0) Entry.Modified = true;
         }
         if (Active.bcf) {
-          unsigned Added =
-              runBogusControlFlow(F, M, OpaqueSeedGV, OpaqueSaltGV, Cfg.bcfProb, funcRng);
+          unsigned Added = runBogusControlFlow(F, M, OpaqueSeedGV, OpaqueSaltGV, Cfg.bcfProb,
+                                               Cfg.bcfMaxLoopDepth, funcRng);
           Stats.bcfBlocksAdded += Added;
-          if (Added > 0) FuncModified = true;
+          if (Added > 0) Entry.Modified = true;
         }
         if (Active.cff) {
           if (runControlFlowFlattening(F, M, OpaqueSeedGV, OpaqueSaltGV, Cfg.cffDecoyStates,
                                        funcRng)) {
             ++Stats.functionsFlattened;
-            FuncModified = true;
+            Entry.Modified = true;
           }
         }
         if (Active.ibr) {
           unsigned Converted = runIndirectBranching(F, M, IbrKeyGV, ibrKeyInit, funcRng);
           Stats.indirectBranches += Converted;
-          if (Converted > 0) FuncModified = true;
+          if (Converted > 0) Entry.Modified = true;
         }
+      }
+    }
+
+    if (!IndirectCallTargets.empty()) {
+      ensureGlobals();
+      SmallPtrSet<Function *, 32> IcallModified;
+      unsigned Rewritten = runIndirectCalls(M, IndirectCallTargets, IcallKeyGV, icallKeyInit,
+                                            IcallModified, modRng);
+      Stats.indirectCalls += Rewritten;
+      for (TargetEntry &Entry : Eligible) {
+        if (IcallModified.count(Entry.Fn)) {
+          Entry.Modified = true;
+        }
+      }
+    }
+
+    for (TargetEntry &Entry : Eligible) {
+      Function &F = *Entry.Fn;
+      const PassMask &Active = Entry.Active;
+      std::mt19937_64 funcRng(
+          splitmix64(Cfg.seed ^ fnv1a64(F.getName()) ^ 0xD1B54A32D192ED03ULL));
+
+      if (Active.gep && Cfg.maxGepSites > 0) {
+        unsigned Geps = runGepObfuscation(F, M, ConstShareGV, constShareInit, Cfg.maxGepSites,
+                                          funcRng);
+        Stats.gepsObfuscated += Geps;
+        if (Geps > 0) Entry.Modified = true;
+      }
+
+      if (Active.cmp && Cfg.maxCmpSites > 0) {
+        unsigned Cmps = runCompareObfuscation(F, M, OpaqueSeedGV, OpaqueSaltGV, ConstShareGV,
+                                              constShareInit, Cfg.maxCmpSites, funcRng);
+        Stats.cmpsObfuscated += Cmps;
+        if (Cmps > 0) Entry.Modified = true;
       }
 
       if (Active.constBlind && Cfg.maxConstSites > 0) {
         unsigned Blinded = runConstantBlinding(F, M, ConstShareGV, constShareInit,
                                                Cfg.maxConstSites, funcRng);
         Stats.constantsBlinded += Blinded;
-        if (Blinded > 0) FuncModified = true;
+        if (Blinded > 0) Entry.Modified = true;
       }
 
       if (Active.mba && Cfg.mbaDensity > 0) {
-        unsigned Subs = runMbaSubstitution(F, Cfg.mbaDensity, Cfg.mbaDepth, funcRng);
+        unsigned Subs = runMbaSubstitution(F, M, Cfg.mbaDensity, Cfg.mbaDepth, funcRng);
         Stats.mbaSubstitutions += Subs;
-        if (Subs > 0) FuncModified = true;
+        if (Subs > 0) Entry.Modified = true;
       }
 
       countIrSize(F, Stats.blocksAfter, Stats.instsAfter);
 
-      if (FuncModified) {
+      if (Entry.Modified) {
         F.addFnAttr("kiwi.obfuscated");
         ++Stats.functionsObfuscated;
         Modified = true;
       }
     }
 
-    if (!IndirectCallTargets.empty()) {
-      ensureGlobals();
-      unsigned Rewritten =
-          runIndirectCalls(M, IndirectCallTargets, IcallKeyGV, icallKeyInit, modRng);
-      Stats.indirectCalls += Rewritten;
-      if (Rewritten > 0) Modified = true;
-    }
-
     if (Cfg.printStats) {
-      Stats.print(M.getModuleIdentifier());
+      Stats.print(moduleBasename(M));
     }
     if (!Cfg.reportPath.empty()) {
-      Stats.writeJsonReport(Cfg.reportPath, M.getModuleIdentifier());
+      Stats.writeJsonReport(Cfg.reportPath, moduleBasename(M));
     }
 
     return Modified ? PreservedAnalyses::none() : PreservedAnalyses::all();
@@ -202,6 +260,14 @@ static bool registerNamedPass(StringRef Name, ModulePassManager &MPM) {
     MPM.addPass(KiwiLlvmModulePass(parsePassList("icall")));
     return true;
   }
+  if (Name == "kiwi-gep") {
+    MPM.addPass(KiwiLlvmModulePass(parsePassList("gep")));
+    return true;
+  }
+  if (Name == "kiwi-cmp") {
+    MPM.addPass(KiwiLlvmModulePass(parsePassList("cmp")));
+    return true;
+  }
   if (Name == "kiwi-const") {
     MPM.addPass(KiwiLlvmModulePass(parsePassList("const")));
     return true;
@@ -214,8 +280,7 @@ static bool registerNamedPass(StringRef Name, ModulePassManager &MPM) {
 }
 
 static bool shouldSkipO0() {
-  const char *Raw = std::getenv("KIWI_LLVM_SKIP_O0");
-  return Raw && Raw[0] == '1';
+  return parseBoolEnvFlag("KIWI_LLVM_SKIP_O0", false);
 }
 
 }
@@ -223,11 +288,11 @@ static bool shouldSkipO0() {
 #if defined(_WIN32)
 #define KIWI_PLUGIN_EXPORT __declspec(dllexport)
 #else
-#define KIWI_PLUGIN_EXPORT LLVM_ATTRIBUTE_WEAK
+#define KIWI_PLUGIN_EXPORT __attribute__((visibility("default"))) LLVM_ATTRIBUTE_WEAK
 #endif
 
 extern "C" KIWI_PLUGIN_EXPORT ::llvm::PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "KiwiLlvmPass", "v1.0.0", [](PassBuilder &PB) {
+  return {LLVM_PLUGIN_API_VERSION, "KiwiLlvmPass", KIWI_LLVM_VERSION, [](PassBuilder &PB) {
             PB.registerPipelineParsingCallback(
                 [](StringRef Name, ModulePassManager &MPM,
                    ArrayRef<PassBuilder::PipelineElement>) {
@@ -238,24 +303,27 @@ extern "C" KIWI_PLUGIN_EXPORT ::llvm::PassPluginLibraryInfo llvmGetPassPluginInf
             PB.registerOptimizerLastEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel Level,
                    ThinOrFullLTOPhase Phase) {
-                  if (Level == OptimizationLevel::O0 && shouldSkipO0()) return;
+                  bool IsO0 = (Level == OptimizationLevel::O0);
+                  if (IsO0 && shouldSkipO0()) return;
                   if (Phase != ThinOrFullLTOPhase::FullLTOPreLink &&
                       Phase != ThinOrFullLTOPhase::ThinLTOPreLink) {
-                    MPM.addPass(KiwiLlvmModulePass());
+                    MPM.addPass(KiwiLlvmModulePass(IsO0));
                   }
                 });
 #else
             PB.registerOptimizerLastEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel Level) {
-                  if (Level == OptimizationLevel::O0 && shouldSkipO0()) return;
-                  MPM.addPass(KiwiLlvmModulePass());
+                  bool IsO0 = (Level == OptimizationLevel::O0);
+                  if (IsO0 && shouldSkipO0()) return;
+                  MPM.addPass(KiwiLlvmModulePass(IsO0));
                 });
 #endif
 
             PB.registerFullLinkTimeOptimizationLastEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel Level) {
-                  if (Level == OptimizationLevel::O0 && shouldSkipO0()) return;
-                  MPM.addPass(KiwiLlvmModulePass());
+                  bool IsO0 = (Level == OptimizationLevel::O0);
+                  if (IsO0 && shouldSkipO0()) return;
+                  MPM.addPass(KiwiLlvmModulePass(IsO0));
                 });
           }};
 }

@@ -7,6 +7,11 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/Alignment.h"
+#if LLVM_VERSION_MAJOR >= 17
+#include "llvm/TargetParser/Triple.h"
+#else
+#include "llvm/ADT/Triple.h"
+#endif
 
 #include <algorithm>
 #include <vector>
@@ -17,6 +22,8 @@ namespace kiwi_llvm {
 
 unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
                               uint64_t IbrKeyInit, std::mt19937_64 &rng) {
+  Triple TT(M.getTargetTriple());
+  if (TT.isWasm() || TT.isBPF() || TT.isNVPTX() || TT.isAMDGPU()) return 0;
   if (F.hasComdat() || !F.hasExactDefinition()) return 0;
 
   BasicBlock *Entry = &F.getEntryBlock();
@@ -78,7 +85,7 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
   ArrayType *ArrTy = ArrayType::get(PtrTy, TableElems.size());
   Constant *ArrInit = ConstantArray::get(ArrTy, TableElems);
   std::string TableName = "kw.ibr.tbl." + toHex64(fnv1a64(F.getName()) ^ nextRand(rng));
-  auto *TableGV = new GlobalVariable(M, ArrTy, false, GlobalValue::InternalLinkage,
+  auto *TableGV = new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage,
                                      ArrInit, TableName);
   TableGV->setAlignment(Align(8));
 
@@ -87,6 +94,7 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
   unsigned Converted = 0;
 
   for (BranchInst *Br : Branches) {
+    BasicBlock *ParentBB = Br->getParent();
     IRBuilder<> B(Br);
     uint32_t SiteSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
     uint32_t Mask32 = BaseKey32 + SiteSalt;
@@ -99,6 +107,10 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
     BasicBlock *Succ0 = Br->getSuccessor(0);
     BasicBlock *Succ1 = Br->isConditional() ? Br->getSuccessor(1) : nullptr;
     bool DistinctCond = Br->isConditional() && (Succ0 != Succ1);
+
+    if (Br->isConditional() && Succ0 == Succ1) {
+      Succ0->removePredecessor(ParentBB, true);
+    }
 
     Value *EncIdx = nullptr;
     if (DistinctCond) {

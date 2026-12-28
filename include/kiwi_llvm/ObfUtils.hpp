@@ -23,6 +23,7 @@ uint64_t splitmix64(uint64_t x);
 uint64_t fnv1a64(llvm::StringRef S);
 uint64_t modInv64(uint64_t oddVal);
 std::string toHex64(uint64_t v);
+llvm::StringRef moduleBasename(const llvm::Module &M);
 
 template <typename BBType = llvm::BasicBlock>
 inline llvm::Instruction *getFirstNonPHIOrDbgOrLifetimeInst(BBType *BB) {
@@ -38,6 +39,7 @@ inline llvm::Instruction *getFirstNonPHIOrDbgOrLifetimeInst(BBType *BB) {
 }
 
 bool supportsRegAsmBarrier(const llvm::Module &M);
+bool supportsRegAsmBarrierForType(const llvm::Module &M, llvm::Type *Ty);
 
 llvm::Value *insertOpaqueBarrier(llvm::IRBuilder<> &B, llvm::Module &M, llvm::Value *V,
                                  const llvm::Twine &Name = "kw.bar");
@@ -49,7 +51,7 @@ llvm::Value *createRotl32(llvm::IRBuilder<> &B, llvm::Value *V, unsigned Shift);
 
 bool isBlockInCycle(const llvm::BasicBlock *Target);
 
-bool prepareAndValidateForCFG(llvm::Function &F);
+bool prepareAndValidateForCFG(llvm::Function &F, bool &OutModified);
 
 bool isPureCloneableInstruction(const llvm::Instruction &I);
 

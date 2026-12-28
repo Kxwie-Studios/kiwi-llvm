@@ -26,11 +26,13 @@ struct PassMask {
   bool cff = true;
   bool ibr = true;
   bool icall = true;
+  bool gep = true;
+  bool cmp = true;
   bool constBlind = true;
   bool mba = true;
 
   bool anyFunctionPass() const {
-    return split || bcf || cff || ibr || icall || constBlind || mba;
+    return split || bcf || cff || ibr || icall || gep || cmp || constBlind || mba;
   }
 };
 
@@ -43,14 +45,18 @@ struct PassConfig {
 
   unsigned splitCount = 2;
   unsigned bcfProb = 55;
+  unsigned bcfMaxLoopDepth = 1;
   unsigned cffDecoyStates = 3;
   unsigned mbaDensity = 70;
   unsigned mbaDepth = 1;
   unsigned maxConstSites = 96;
+  unsigned maxGepSites = 64;
+  unsigned maxCmpSites = 64;
   unsigned minStringLen = 4;
   bool stackStrings = true;
   bool encryptAllStrings = false;
   bool skipO0 = false;
+  bool atO0 = false;
   bool printStats = false;
   std::string reportPath;
 
@@ -62,9 +68,10 @@ struct PassConfig {
   llvm::DenseMap<const llvm::Function *, PassMask> functionPassOverrides;
   llvm::SmallPtrSet<const llvm::GlobalVariable *, 32> protectedGlobals;
 
-  static PassConfig fromEnvironment(const llvm::Module &M);
+  static PassConfig fromEnvironment(const llvm::Module &M, bool AtO0 = false);
   void scanModuleAnnotations(const llvm::Module &M);
 
+  bool isExcludedFunction(const llvm::Function &F) const;
   bool shouldObfuscateFunction(const llvm::Function &F) const;
   PassMask effectivePassesFor(const llvm::Function &F) const;
 };
@@ -91,6 +98,8 @@ struct PassStats {
   unsigned functionsFlattened = 0;
   unsigned indirectBranches = 0;
   unsigned indirectCalls = 0;
+  unsigned gepsObfuscated = 0;
+  unsigned cmpsObfuscated = 0;
   unsigned constantsBlinded = 0;
   unsigned mbaSubstitutions = 0;
 
@@ -99,5 +108,6 @@ struct PassStats {
 };
 
 PassMask parsePassList(llvm::StringRef Spec);
+bool parseBoolEnvFlag(const char *Name, bool DefaultVal);
 
 }

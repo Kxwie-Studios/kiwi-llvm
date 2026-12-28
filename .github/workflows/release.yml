@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0)'
+        description: 'Release tag (e.g. v1.1.0)'
         required: true
 
 permissions:
@@ -27,7 +27,7 @@ jobs:
       - name: Install LLVM ${{ matrix.llvm }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg lsb-release cmake ninja-build
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg lsb-release cmake ninja-build python3
           if [ "${{ matrix.llvm }}" = "18" ]; then
             sudo apt-get install -y --no-install-recommends llvm-18-dev llvm-18-tools clang-18 lld-18
           else
@@ -53,6 +53,24 @@ jobs:
         with:
           name: linux-llvm${{ matrix.llvm }}
           path: dist/*
+
+  publish-linux:
+    needs: [build-linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-llvm*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish Linux release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "kiwi-llvm ${{ inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: artifacts/*
 
   build-macos:
     name: Build macOS ARM64 LLVM
@@ -85,19 +103,18 @@ jobs:
           name: macos-arm64
           path: dist/*
 
-  publish:
-    needs: [build-linux, build-macos]
+  publish-macos:
+    needs: [build-macos]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: macos-arm64
           path: artifacts
-          merge-multiple: true
 
-      - name: Publish GitHub Release
+      - name: Attach macOS release assets
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: "kiwi-llvm ${{ inputs.tag || github.ref_name }}"
-          generate_release_notes: true
           files: artifacts/*

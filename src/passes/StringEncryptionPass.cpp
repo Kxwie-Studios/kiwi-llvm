@@ -8,7 +8,10 @@
 #include "llvm/Support/Alignment.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <string>
 #include <vector>
 
 using namespace llvm;
@@ -17,9 +20,16 @@ namespace kiwi_llvm {
 
 namespace {
 
+enum class StringKind {
+  CString,
+  ByteString,
+  PackedStructString,
+  Utf16CString,
+};
+
 struct StringTarget {
   GlobalVariable *GV;
-  uint64_t Len;
+  uint64_t ByteLen;
   uint64_t Key0;
   uint64_t Step;
 };
@@ -30,8 +40,41 @@ static bool isNonCapturingStdlibName(StringRef Name) {
          Name == "snprintf" || Name == "sprintf";
 }
 
-static bool canUseStackDecryption(GlobalVariable *GV, const PassConfig &Cfg, uint64_t Len) {
+static bool isMostlyPrintableUtf8(StringRef Raw) {
+  if (Raw.empty()) return false;
+  size_t Printable = 0;
+  for (unsigned char C : Raw) {
+    if (C == 0) return false;
+    if ((C >= 0x20 && C <= 0x7E) || C == '\t' || C == '\n' || C == '\r') {
+      ++Printable;
+    } else if (C >= 0x80) {
+      ++Printable;
+    }
+  }
+  return (Printable * 100) >= (Raw.size() * 85);
+}
+
+static bool isPrintableUtf16CString(const ConstantDataSequential *CDS, unsigned minLen) {
+  unsigned N = CDS->getNumElements();
+  if (N < minLen + 1 || N > 2048) return false;
+  if (CDS->getElementAsInteger(N - 1) != 0) return false;
+  unsigned Printable = 0;
+  for (unsigned i = 0; i + 1 < N; ++i) {
+    uint64_t Ch = CDS->getElementAsInteger(i);
+    if (Ch == 0) return false;
+    if ((Ch >= 0x20 && Ch <= 0x7E) || Ch == '\t' || Ch == '\n' || Ch == '\r' ||
+        (Ch >= 0x00A0 && Ch <= 0xD7FF)) {
+      ++Printable;
+    }
+  }
+  return (Printable * 100) >= ((N - 1) * 85);
+}
+
+static bool canUseStackDecryption(GlobalVariable *GV, const Module &M, const PassConfig &Cfg,
+                                  bool IgnoreOverrides, uint64_t Len, StringKind Kind) {
+  if (Kind != StringKind::CString) return false;
   if (!Cfg.stackStrings || Len > 256 || GV->use_empty()) return false;
+  if (M.getDataLayout().getAllocaAddrSpace() != 0) return false;
 
   bool HasAtLeastOneCall = false;
   for (const Use &U : GV->uses()) {
@@ -40,11 +83,14 @@ static bool canUseStackDecryption(GlobalVariable *GV, const PassConfig &Cfg, uin
 
     const Function *Caller = CI->getFunction();
     if (!Caller || !Cfg.shouldObfuscateFunction(*Caller)) return false;
+    if (!IgnoreOverrides && !Cfg.effectivePassesFor(*Caller).str) return false;
 
     unsigned OpIdx = U.getOperandNo();
     if (OpIdx >= CI->arg_size()) return false;
 
     const Function *Callee = CI->getCalledFunction();
+    if (Callee && Callee->isIntrinsic()) return false;
+
     bool SafeArg = false;
     if (Callee && isNonCapturingStdlibName(Callee->getName())) {
       SafeArg = true;
@@ -57,7 +103,7 @@ static bool canUseStackDecryption(GlobalVariable *GV, const PassConfig &Cfg, uin
   return HasAtLeastOneCall;
 }
 
-static void classifyUsers(const Value *V, const PassConfig &Cfg,
+static void classifyUsers(const Value *V, const PassConfig &Cfg, bool IgnoreOverrides,
                           SmallPtrSetImpl<const Value *> &Visited, bool &UsedByProtected,
                           bool &UsedByTargetFn, bool &UsedByExplicitExclude) {
   if (!Visited.insert(V).second) return;
@@ -65,21 +111,28 @@ static void classifyUsers(const Value *V, const PassConfig &Cfg,
     if (auto *I = dyn_cast<Instruction>(U)) {
       const Function *ParentFn = I->getFunction();
       if (ParentFn) {
-        if (Cfg.annotatedExclude.count(ParentFn)) {
+        if (Cfg.isExcludedFunction(*ParentFn)) {
           UsedByExplicitExclude = true;
         }
         if (Cfg.shouldObfuscateFunction(*ParentFn)) {
-          UsedByTargetFn = true;
+          if (IgnoreOverrides || Cfg.effectivePassesFor(*ParentFn).str) {
+            UsedByTargetFn = true;
+          } else {
+            UsedByExplicitExclude = true;
+          }
         }
       }
     } else if (auto *GV = dyn_cast<GlobalVariable>(U)) {
-      if (Cfg.protectedGlobals.count(GV) || GV->getName().starts_with("llvm.")) {
+      if (Cfg.protectedGlobals.count(GV) || GV->getName().starts_with("llvm.") ||
+          GV->hasSection()) {
         UsedByProtected = true;
         return;
       }
-      classifyUsers(GV, Cfg, Visited, UsedByProtected, UsedByTargetFn, UsedByExplicitExclude);
+      classifyUsers(GV, Cfg, IgnoreOverrides, Visited, UsedByProtected, UsedByTargetFn,
+                    UsedByExplicitExclude);
     } else if (auto *C = dyn_cast<Constant>(U)) {
-      classifyUsers(C, Cfg, Visited, UsedByProtected, UsedByTargetFn, UsedByExplicitExclude);
+      classifyUsers(C, Cfg, IgnoreOverrides, Visited, UsedByProtected, UsedByTargetFn,
+                    UsedByExplicitExclude);
     }
   }
 }
@@ -240,10 +293,13 @@ static Function *createWipeHelper(Module &M, StringRef Suffix) {
 
 }
 
-StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg, std::mt19937_64 &rng) {
+StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg,
+                                        bool IgnoreFunctionOverrides, std::mt19937_64 &rng) {
   LLVMContext &Ctx = M.getContext();
   std::vector<StringTarget> StackTargets;
   std::vector<StringTarget> CtorTargets;
+  std::string Suffix = toHex64(nextRand(rng));
+  unsigned RenamedIdx = 0;
 
   for (GlobalVariable &GV : M.globals()) {
     if (!GV.hasInitializer() || !GV.isConstant()) continue;
@@ -258,25 +314,73 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg, std::m
       continue;
     }
 
-    auto *ArrTy = dyn_cast<ArrayType>(GV.getValueType());
-    if (!ArrTy || !ArrTy->getElementType()->isIntegerTy(8)) continue;
+    StringKind Kind = StringKind::CString;
+    StringRef RawBytes;
+    StructType *PackedStructTy = nullptr;
+    bool Matched = false;
 
-    auto *CDS = dyn_cast<ConstantDataSequential>(GV.getInitializer());
-    if (!CDS || !CDS->isCString()) continue;
+    if (auto *ArrTy = dyn_cast<ArrayType>(GV.getValueType())) {
+      if (ArrTy->getElementType()->isIntegerTy(8)) {
+        auto *CDS = dyn_cast<ConstantDataSequential>(GV.getInitializer());
+        if (CDS && CDS->getRawDataValues().size() == ArrTy->getNumElements()) {
+          StringRef Raw = CDS->getRawDataValues();
+          if (CDS->isCString()) {
+            if (Raw.size() >= static_cast<size_t>(Cfg.minStringLen) + 1 && Raw.size() <= 4096) {
+              Kind = StringKind::CString;
+              RawBytes = Raw;
+              Matched = true;
+            }
+          } else if (CDS->isString()) {
+            if (Raw.size() >= static_cast<size_t>(Cfg.minStringLen) && Raw.size() <= 4096 &&
+                isMostlyPrintableUtf8(Raw)) {
+              Kind = StringKind::ByteString;
+              RawBytes = Raw;
+              Matched = true;
+            }
+          }
+        }
+      } else if (ArrTy->getElementType()->isIntegerTy(16)) {
+        auto *CDS = dyn_cast<ConstantDataSequential>(GV.getInitializer());
+        if (CDS && isPrintableUtf16CString(CDS, Cfg.minStringLen)) {
+          Kind = StringKind::Utf16CString;
+          RawBytes = CDS->getRawDataValues();
+          Matched = true;
+        }
+      }
+    } else if (auto *STy = dyn_cast<StructType>(GV.getValueType())) {
+      if (STy->getNumElements() == 1) {
+        if (auto *FieldArrTy = dyn_cast<ArrayType>(STy->getElementType(0))) {
+          if (FieldArrTy->getElementType()->isIntegerTy(8)) {
+            if (auto *CS = dyn_cast<ConstantStruct>(GV.getInitializer())) {
+              if (auto *CDS = dyn_cast<ConstantDataSequential>(CS->getOperand(0))) {
+                StringRef Raw = CDS->getRawDataValues();
+                if (Raw.size() == FieldArrTy->getNumElements() &&
+                    Raw.size() >= static_cast<size_t>(Cfg.minStringLen) && Raw.size() <= 4096 &&
+                    (CDS->isCString() || (CDS->isString() && isMostlyPrintableUtf8(Raw)))) {
+                  Kind = StringKind::PackedStructString;
+                  RawBytes = Raw;
+                  PackedStructTy = STy;
+                  Matched = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
 
-    StringRef Raw = CDS->getRawDataValues();
-    if (Raw.size() != ArrTy->getNumElements()) continue;
-    if (Raw.size() < static_cast<size_t>(Cfg.minStringLen) + 1 || Raw.size() > 4096) continue;
+    if (!Matched) continue;
 
     SmallPtrSet<const Value *, 32> Visited;
     bool UsedByProtected = false;
     bool UsedByTargetFn = false;
     bool UsedByExplicitExclude = false;
-    classifyUsers(&GV, Cfg, Visited, UsedByProtected, UsedByTargetFn, UsedByExplicitExclude);
+    classifyUsers(&GV, Cfg, IgnoreFunctionOverrides, Visited, UsedByProtected, UsedByTargetFn,
+                  UsedByExplicitExclude);
     if (UsedByProtected) continue;
 
     if (!Cfg.encryptAllStrings) {
-      if (Cfg.mode == TargetMode::All) {
+      if (Cfg.mode == TargetMode::All && Cfg.passes.str) {
         if (UsedByExplicitExclude && !UsedByTargetFn) continue;
       } else {
         if (!UsedByTargetFn) continue;
@@ -286,30 +390,42 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg, std::m
     uint64_t Key0 = nextRand(rng) | 1ULL;
     uint64_t Step = (nextRand(rng) | 1ULL) ^ 0x9E3779B97F4A7C15ULL;
 
-    std::vector<uint8_t> Enc(Raw.size());
+    std::vector<uint8_t> Enc(RawBytes.size());
     uint64_t State = Key0;
-    for (size_t i = 0; i < Raw.size(); ++i) {
+    for (size_t i = 0; i < RawBytes.size(); ++i) {
       uint8_t Mask = static_cast<uint8_t>((State ^ (State >> 8) ^ (State >> 16)) & 0xFFu);
-      Enc[i] = static_cast<uint8_t>(Raw[i]) ^ Mask;
+      Enc[i] = static_cast<uint8_t>(RawBytes[i]) ^ Mask;
       State = (State + Step) ^ (State >> 7);
     }
 
-    bool UseStack = canUseStackDecryption(&GV, Cfg, static_cast<uint64_t>(Raw.size()));
-    GV.setInitializer(ConstantDataArray::get(Ctx, ArrayRef<uint8_t>(Enc)));
+    bool UseStack = canUseStackDecryption(&GV, M, Cfg, IgnoreFunctionOverrides,
+                                          static_cast<uint64_t>(RawBytes.size()), Kind);
+
+    if (Kind == StringKind::Utf16CString) {
+      std::vector<uint16_t> Enc16(Enc.size() / 2);
+      std::memcpy(Enc16.data(), Enc.data(), Enc.size());
+      GV.setInitializer(ConstantDataArray::get(Ctx, ArrayRef<uint16_t>(Enc16)));
+    } else if (Kind == StringKind::PackedStructString) {
+      Constant *EncArr = ConstantDataArray::get(Ctx, ArrayRef<uint8_t>(Enc));
+      GV.setInitializer(ConstantStruct::get(PackedStructTy, {EncArr}));
+    } else {
+      GV.setInitializer(ConstantDataArray::get(Ctx, ArrayRef<uint8_t>(Enc)));
+    }
+
     GV.setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+    GV.setName("kw.str." + Suffix.substr(0, 8) + "." + std::to_string(RenamedIdx++));
 
     if (UseStack) {
-      StackTargets.push_back({&GV, static_cast<uint64_t>(Raw.size()), Key0, Step});
+      StackTargets.push_back({&GV, static_cast<uint64_t>(RawBytes.size()), Key0, Step});
     } else {
       GV.setConstant(false);
-      CtorTargets.push_back({&GV, static_cast<uint64_t>(Raw.size()), Key0, Step});
+      CtorTargets.push_back({&GV, static_cast<uint64_t>(RawBytes.size()), Key0, Step});
     }
   }
 
   StringEncryptResult Result{};
   if (StackTargets.empty() && CtorTargets.empty()) return Result;
 
-  std::string Suffix = toHex64(nextRand(rng));
   Type *VoidTy = Type::getVoidTy(Ctx);
   Type *I8 = Type::getInt8Ty(Ctx);
   Type *I64 = Type::getInt64Ty(Ctx);
@@ -332,19 +448,21 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg, std::m
         }
       }
 
-      ArrayType *BufTy = ArrayType::get(I8, T.Len);
+      ArrayType *BufTy = ArrayType::get(I8, T.ByteLen);
+      Align ReqAlign = std::max(Align(16), T.GV->getAlign().valueOrOne());
       for (CallInst *CI : CallSites) {
         Function *Caller = CI->getFunction();
         IRBuilder<> EntryB(&Caller->getEntryBlock(), Caller->getEntryBlock().getFirstInsertionPt());
         AllocaInst *StackBuf = EntryB.CreateAlloca(BufTy, nullptr, "kw.str.buf");
-        StackBuf->setAlignment(Align(1));
+        StackBuf->setAlignment(ReqAlign);
 
         IRBuilder<> PreB(CI);
         LoadInst *RawMaster = PreB.CreateLoad(I64, MasterGV, true, "kw.str.m");
         Value *BarMaster = insertOpaqueBarrier(PreB, M, RawMaster, "kw.str.mb");
         Value *KeyVal = PreB.CreateXor(BarMaster, ConstantInt::get(I64, T.Key0 ^ MasterKey), "k");
         Value *StepVal = PreB.CreateXor(BarMaster, ConstantInt::get(I64, T.Step ^ MasterKey), "s");
-        PreB.CreateCall(StackDec, {StackBuf, T.GV, ConstantInt::get(I64, T.Len), KeyVal, StepVal});
+        PreB.CreateCall(StackDec,
+                        {StackBuf, T.GV, ConstantInt::get(I64, T.ByteLen), KeyVal, StepVal});
 
         CI->setTailCallKind(CallInst::TCK_None);
         for (unsigned idx = 0; idx < CI->arg_size(); ++idx) {
@@ -355,7 +473,7 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg, std::m
 
         if (Instruction *NextInst = CI->getNextNode()) {
           IRBuilder<> PostB(NextInst);
-          PostB.CreateCall(WipeFn, {StackBuf, ConstantInt::get(I64, T.Len)});
+          PostB.CreateCall(WipeFn, {StackBuf, ConstantInt::get(I64, T.ByteLen)});
         }
       }
       ++Result.stackEncrypted;
@@ -376,24 +494,44 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg, std::m
     InitFn->addFnAttr("kiwi.obfuscated");
 
     BasicBlock *EntryBB = BasicBlock::Create(Ctx, "entry", InitFn);
-    BasicBlock *DoneBB = BasicBlock::Create(Ctx, "done", InitFn);
+    BasicBlock *TryLockBB = BasicBlock::Create(Ctx, "trylock", InitFn);
     BasicBlock *RunBB = BasicBlock::Create(Ctx, "decrypt", InitFn);
+    BasicBlock *SpinBB = BasicBlock::Create(Ctx, "spin", InitFn);
+    BasicBlock *DoneBB = BasicBlock::Create(Ctx, "done", InitFn);
 
     IRBuilder<> EB(EntryBB);
-    LoadInst *Flag = EB.CreateLoad(I8, OnceGV, true, "once");
-    EB.CreateCondBr(EB.CreateICmpNE(Flag, ConstantInt::get(I8, 0), "already"), DoneBB, RunBB);
+    LoadInst *InitSt = EB.CreateLoad(I8, OnceGV, "st");
+    InitSt->setAtomic(AtomicOrdering::Acquire);
+    InitSt->setAlignment(Align(1));
+    EB.CreateCondBr(EB.CreateICmpEQ(InitSt, ConstantInt::get(I8, 2), "is_done"), DoneBB,
+                    TryLockBB);
+
+    IRBuilder<> TB(TryLockBB);
+    AtomicCmpXchgInst *CX = TB.CreateAtomicCmpXchg(
+        OnceGV, ConstantInt::get(I8, 0), ConstantInt::get(I8, 1), MaybeAlign(1),
+        AtomicOrdering::AcqRel, AtomicOrdering::Acquire);
+    Value *Won = TB.CreateExtractValue(CX, 1, "won");
+    TB.CreateCondBr(Won, RunBB, SpinBB);
 
     IRBuilder<> RB(RunBB);
-    RB.CreateStore(ConstantInt::get(I8, 1), OnceGV, true);
     LoadInst *RawMaster = RB.CreateLoad(I64, MasterGV, true, "master");
     Value *BarMaster = insertOpaqueBarrier(RB, M, RawMaster, "master.bar");
 
     for (const StringTarget &T : CtorTargets) {
       Value *KeyVal = RB.CreateXor(BarMaster, ConstantInt::get(I64, T.Key0 ^ MasterKey), "k");
       Value *StepVal = RB.CreateXor(BarMaster, ConstantInt::get(I64, T.Step ^ MasterKey), "s");
-      RB.CreateCall(DecHelper, {T.GV, ConstantInt::get(I64, T.Len), KeyVal, StepVal});
+      RB.CreateCall(DecHelper, {T.GV, ConstantInt::get(I64, T.ByteLen), KeyVal, StepVal});
     }
+    StoreInst *DoneSt = RB.CreateStore(ConstantInt::get(I8, 2), OnceGV);
+    DoneSt->setAtomic(AtomicOrdering::Release);
+    DoneSt->setAlignment(Align(1));
     RB.CreateBr(DoneBB);
+
+    IRBuilder<> SB(SpinBB);
+    LoadInst *SpinSt = SB.CreateLoad(I8, OnceGV, "spin.st");
+    SpinSt->setAtomic(AtomicOrdering::Acquire);
+    SpinSt->setAlignment(Align(1));
+    SB.CreateCondBr(SB.CreateICmpEQ(SpinSt, ConstantInt::get(I8, 2), "spin.done"), DoneBB, SpinBB);
 
     IRBuilder<> DB(DoneBB);
     DB.CreateRetVoid();

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(KiwiLlvmPass VERSION 1.0.0 LANGUAGES C CXX)
+project(KiwiLlvmPass VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,6 +28,8 @@ set(KIWI_LLVM_SOURCES
   src/passes/ControlFlowFlatteningPass.cpp
   src/passes/IndirectBranchPass.cpp
   src/passes/IndirectCallPass.cpp
+  src/passes/GepObfuscationPass.cpp
+  src/passes/CompareObfuscationPass.cpp
   src/passes/ConstantBlindingPass.cpp
   src/passes/MbaSubstitutionPass.cpp
 )
@@ -38,14 +40,17 @@ target_include_directories(KiwiLlvmPass PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   ${LLVM_INCLUDE_DIRS}
 )
-target_compile_definitions(KiwiLlvmPass PRIVATE ${LLVM_DEFINITIONS_LIST})
+target_compile_definitions(KiwiLlvmPass PRIVATE
+  ${LLVM_DEFINITIONS_LIST}
+  KIWI_LLVM_VERSION="v${PROJECT_VERSION}"
+)
 
 if(MSVC)
   target_compile_options(KiwiLlvmPass PRIVATE /W4 /Zc:__cplusplus)
   set_target_properties(KiwiLlvmPass PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS OFF)
   target_link_options(KiwiLlvmPass PRIVATE "/EXPORT:llvmGetPassPluginInfo")
 else()
-  target_compile_options(KiwiLlvmPass PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_compile_options(KiwiLlvmPass PRIVATE -Wall -Wextra -Wno-unused-parameter -fvisibility=hidden)
 endif()
 
 if(NOT LLVM_ENABLE_RTTI)

@@ -2,12 +2,12 @@
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/IR/Comdat.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/Alignment.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #if LLVM_VERSION_MAJOR >= 17
 #include "llvm/TargetParser/Triple.h"
 #else
@@ -54,35 +54,64 @@ std::string toHex64(uint64_t v) {
   return std::string(buf);
 }
 
+StringRef moduleBasename(const Module &M) {
+  StringRef Src = M.getSourceFileName();
+  if (Src.empty()) {
+    Src = M.getModuleIdentifier();
+  }
+  size_t Pos = Src.find_last_of("/\\");
+  if (Pos != StringRef::npos && Pos + 1 < Src.size()) {
+    return Src.substr(Pos + 1);
+  }
+  return Src;
+}
+
 bool supportsRegAsmBarrier(const Module &M) {
   Triple TT(M.getTargetTriple());
-  return TT.isX86() || TT.isAArch64();
+  return TT.isX86_64() || TT.isAArch64() || TT.isRISCV64();
+}
+
+bool supportsRegAsmBarrierForType(const Module &M, Type *Ty) {
+  if (!Ty) return false;
+  Triple TT(M.getTargetTriple());
+  if (!TT.isX86_64() && !TT.isAArch64() && !TT.isRISCV64()) {
+    return false;
+  }
+  if (Ty->isPointerTy()) {
+    return true;
+  }
+  if (!Ty->isIntegerTy()) {
+    return false;
+  }
+  unsigned Bits = Ty->getIntegerBitWidth();
+  unsigned PtrBits = TT.getArchPointerBitWidth();
+  if (PtrBits == 0) PtrBits = 64;
+  return Bits >= 8 && Bits <= PtrBits;
 }
 
 Value *insertOpaqueBarrier(IRBuilder<> &B, Module &M, Value *V, const Twine &Name) {
-  if (!supportsRegAsmBarrier(M)) {
+  Type *Ty = V->getType();
+  if (!supportsRegAsmBarrierForType(M, Ty)) {
     return V;
   }
-  Type *Ty = V->getType();
   FunctionType *AsmTy = FunctionType::get(Ty, {Ty}, false);
   InlineAsm *IA = InlineAsm::get(AsmTy, "", "=r,0", true);
   return B.CreateCall(AsmTy, IA, {V}, Name);
 }
 
 GlobalVariable *getOrCreateObfGlobal(Module &M, Type *Ty, uint64_t InitVal, StringRef Prefix) {
-  std::string Name = (Prefix + "." + toHex64(InitVal)).str();
+  uint64_t Tag = splitmix64(InitVal ^ fnv1a64(Prefix) ^ 0xA5B4C3D2E1F01234ULL);
+  std::string Name = (Prefix + "." + toHex64(Tag)).str();
   if (auto *Existing = M.getNamedGlobal(Name)) {
-    return Existing;
+    if (Existing->getValueType() == Ty && Existing->hasInternalLinkage()) {
+      return Existing;
+    }
+    Tag = splitmix64(Tag ^ 0x517CC1B727220A95ULL);
+    Name = (Prefix + "." + toHex64(Tag)).str();
   }
-  auto *GV = new GlobalVariable(M, Ty, false, GlobalValue::LinkOnceAnyLinkage,
+  auto *GV = new GlobalVariable(M, Ty, false, GlobalValue::InternalLinkage,
                                 ConstantInt::get(Ty, InitVal), Name);
   GV->setAlignment(Align(8));
-  Triple TT(M.getTargetTriple());
-  if (TT.isOSBinFormatCOFF()) {
-    Comdat *C = M.getOrInsertComdat(GV->getName());
-    C->setSelectionKind(Comdat::Any);
-    GV->setComdat(C);
-  }
   return GV;
 }
 
@@ -122,11 +151,23 @@ bool isBlockInCycle(const BasicBlock *Target) {
   return false;
 }
 
-bool prepareAndValidateForCFG(Function &F) {
-  if (F.isDeclaration() || F.empty()) return false;
+static bool isUnsafeTypeForDemotion(Type *Ty) {
+  if (!Ty || Ty->isVoidTy()) return false;
+  if (Ty->isTokenTy() || Ty->isTargetExtTy() || !Ty->isSized()) return true;
+  return false;
+}
 
-  BasicBlock &Entry = F.getEntryBlock();
-  std::vector<AllocaInst *> safeHoistAllocas;
+bool prepareAndValidateForCFG(Function &F, bool &OutModified) {
+  if (F.isDeclaration() || F.empty()) return false;
+  if (F.isPresplitCoroutine()) return false;
+
+  for (const Argument &Arg : F.args()) {
+    if (Arg.hasSwiftErrorAttr() || Arg.hasSwiftAsyncAttr() || Arg.hasInAllocaAttr() ||
+        Arg.hasPreallocatedAttr()) {
+      return false;
+    }
+    if (isUnsafeTypeForDemotion(Arg.getType())) return false;
+  }
 
   for (BasicBlock &BB : F) {
     if (BB.isEHPad() || BB.hasAddressTaken()) return false;
@@ -137,34 +178,48 @@ bool prepareAndValidateForCFG(Function &F) {
         isa<IndirectBrInst>(Term) || isa<ResumeInst>(Term)) {
       return false;
     }
-
-    bool seenNonAllocaInEntry = false;
     for (Instruction &I : BB) {
-      if (I.isEHPad() || I.getType()->isTokenTy()) return false;
+      if (I.isEHPad() || isUnsafeTypeForDemotion(I.getType())) return false;
       for (const Use &U : I.operands()) {
-        if (U->getType()->isTokenTy()) return false;
+        if (isUnsafeTypeForDemotion(U->getType())) return false;
       }
-
       if (auto *CB = dyn_cast<CallBase>(&I)) {
         if (isa<InvokeInst>(CB) || isa<CallBrInst>(CB)) return false;
         if (CB->isMustTailCall() || CB->hasFnAttr(Attribute::ReturnsTwice)) return false;
         if (CB->countOperandBundlesOfType(LLVMContext::OB_preallocated) > 0) return false;
         for (unsigned idx = 0; idx < CB->arg_size(); ++idx) {
           if (CB->paramHasAttr(idx, Attribute::InAlloca) ||
-              CB->paramHasAttr(idx, Attribute::Preallocated)) {
+              CB->paramHasAttr(idx, Attribute::Preallocated) ||
+              CB->paramHasAttr(idx, Attribute::SwiftError) ||
+              CB->paramHasAttr(idx, Attribute::SwiftAsync)) {
             return false;
           }
         }
         if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
           auto ID = II->getIntrinsicID();
-          if (ID == Intrinsic::stacksave || ID == Intrinsic::stackrestore) {
+          if (ID == Intrinsic::stacksave || ID == Intrinsic::stackrestore ||
+              ID == Intrinsic::experimental_deoptimize) {
             return false;
           }
         }
       }
-
       if (auto *AI = dyn_cast<AllocaInst>(&I)) {
         if (AI->isUsedWithInAlloca() || AI->isSwiftError()) return false;
+      }
+    }
+  }
+
+  if (EliminateUnreachableBlocks(F)) {
+    OutModified = true;
+  }
+
+  BasicBlock &Entry = F.getEntryBlock();
+  std::vector<AllocaInst *> safeHoistAllocas;
+
+  for (BasicBlock &BB : F) {
+    bool seenNonAllocaInEntry = false;
+    for (Instruction &I : BB) {
+      if (auto *AI = dyn_cast<AllocaInst>(&I)) {
         if (&BB != &Entry) {
           if (!isa<ConstantInt>(AI->getArraySize()) || isBlockInCycle(&BB)) {
             return false;
@@ -185,6 +240,7 @@ bool prepareAndValidateForCFG(Function &F) {
 
   for (AllocaInst *AI : safeHoistAllocas) {
     AI->moveBefore(Entry, Entry.getFirstInsertionPt());
+    OutModified = true;
   }
 
   return true;
@@ -199,7 +255,7 @@ bool isPureCloneableInstruction(const Instruction &I) {
       isa<PHINode>(&I) || isa<VAArgInst>(&I)) {
     return false;
   }
-  if (I.getType()->isTokenTy()) return false;
+  if (isUnsafeTypeForDemotion(I.getType())) return false;
   return true;
 }
 

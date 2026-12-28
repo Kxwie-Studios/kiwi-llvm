@@ -3,6 +3,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -17,6 +18,7 @@ namespace kiwi_llvm {
 
 unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets,
                           GlobalVariable *IcallKeyGV, uint64_t IcallKeyInit,
+                          SmallPtrSetImpl<Function *> &ModifiedFns,
                           std::mt19937_64 &rng) {
   std::vector<CallInst *> CallSites;
   SmallPtrSet<Function *, 32> CalleeSet;
@@ -28,6 +30,12 @@ unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets,
       for (Instruction &I : BB) {
         auto *CI = dyn_cast<CallInst>(&I);
         if (!CI || CI->isInlineAsm() || CI->isMustTailCall()) continue;
+        if (CI->getCallingConv() == CallingConv::AnyReg) continue;
+        if (CI->getFunctionType()->isVarArg()) continue;
+        if (CI->hasFnAttr(Attribute::NoDuplicate) || CI->hasFnAttr(Attribute::Convergent) ||
+            CI->hasFnAttr(Attribute::ReturnsTwice)) {
+          continue;
+        }
         Function *Callee = CI->getCalledFunction();
         if (!Callee || Callee->isIntrinsic() || Callee->isVarArg()) continue;
         if (Callee->getName().starts_with("__kiwi_") || Callee->getName().starts_with("llvm.")) {
@@ -58,7 +66,8 @@ unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets,
   LLVMContext &Ctx = M.getContext();
   Type *I32 = Type::getInt32Ty(Ctx);
   Type *I64 = Type::getInt64Ty(Ctx);
-  Type *PtrTy = PointerType::getUnqual(Ctx);
+  unsigned ProgAS = M.getDataLayout().getProgramAddressSpace();
+  Type *PtrTy = PointerType::get(Ctx, ProgAS);
 
   DenseMap<Function *, uint32_t> IndexMap;
   IndexMap.reserve(static_cast<unsigned>(Callees.size()));
@@ -73,7 +82,7 @@ unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets,
   ArrayType *ArrTy = ArrayType::get(PtrTy, TableElems.size());
   Constant *ArrInit = ConstantArray::get(ArrTy, TableElems);
   std::string TableName = "kw.icall.tbl." + toHex64(nextRand(rng));
-  auto *TableGV = new GlobalVariable(M, ArrTy, false, GlobalValue::InternalLinkage,
+  auto *TableGV = new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage,
                                      ArrInit, TableName);
   TableGV->setAlignment(Align(8));
 
@@ -101,6 +110,7 @@ unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets,
     Value *BarFn = insertOpaqueBarrier(B, M, FnPtr, "kw.ic.fnbar");
 
     CI->setCalledOperand(BarFn);
+    ModifiedFns.insert(CI->getFunction());
     ++Rewritten;
   }
 

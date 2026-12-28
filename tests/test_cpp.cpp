@@ -2,12 +2,20 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define KIWI_NOINLINE __attribute__((noinline))
 #define KIWI_OBF __attribute__((annotate("kiwi_obf")))
 
 static std::string g_banner = "KIWI_CPP_GLOBAL_CTOR_SECRET_4412";
+
+struct ScopeCounter {
+  int *target;
+  int delta;
+  ScopeCounter(int *t, int d) : target(t), delta(d) {}
+  ~ScopeCounter() { *target += delta; }
+};
 
 template <typename T>
 KIWI_NOINLINE static T comdat_accumulate(const std::vector<T> &items, T salt) {
@@ -16,6 +24,19 @@ KIWI_NOINLINE static T comdat_accumulate(const std::vector<T> &items, T salt) {
     acc = (acc ^ (items[i] + static_cast<T>(i * 7))) + static_cast<T>(0x1357);
   }
   return acc;
+}
+
+KIWI_NOINLINE KIWI_OBF static void nested_rethrow(int level, int *raiiAcc) {
+  ScopeCounter guard(raiiAcc, level * 10);
+  if (level <= 1) {
+    throw std::runtime_error("nested_boom");
+  }
+  try {
+    nested_rethrow(level - 1, raiiAcc);
+  } catch (const std::runtime_error &) {
+    *raiiAcc += 3;
+    throw;
+  }
 }
 
 KIWI_NOINLINE KIWI_OBF static int checked_divide_sum(int a, int b) {
@@ -49,11 +70,30 @@ int main() {
   uint32_t tmpl = comdat_accumulate<uint32_t>(vals, 0x77112233u);
   int ok = checked_divide_sum(900, 7);
   int caught = checked_divide_sum(900, 0);
-  uint64_t h = non_eh_hash(0xCAFEBABE12345678ULL, 64);
+
+  int raiiAcc = 0;
+  int nestedCaught = 0;
+  try {
+    nested_rethrow(3, &raiiAcc);
+  } catch (const std::runtime_error &e) {
+    nestedCaught = static_cast<int>(std::string(e.what()).size());
+  }
+
+  uint64_t threadOut[4] = {0, 0, 0, 0};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&, t]() {
+      threadOut[t] = non_eh_hash(0xCAFEBABE12345678ULL ^ static_cast<uint64_t>(t * 997), 64);
+    });
+  }
+  for (auto &w : workers) {
+    w.join();
+  }
+  uint64_t h = threadOut[0] ^ threadOut[1] ^ threadOut[2] ^ threadOut[3];
 
   std::cout << "banner=" << g_banner << "\n"
             << "tmpl=" << tmpl << "\n"
-            << "eh=" << ok << ":" << caught << "\n"
+            << "eh=" << ok << ":" << caught << ":" << raiiAcc << ":" << nestedCaught << "\n"
             << "hash=" << std::hex << h << std::dec << "\n";
   return 0;
 }

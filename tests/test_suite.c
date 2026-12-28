@@ -1,11 +1,21 @@
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define KIWI_NOINLINE __attribute__((noinline))
 #define KIWI_OBF __attribute__((annotate("kiwi_obf")))
 #define KIWI_OBF_CUSTOM __attribute__((annotate("kiwi_obf:cff,mba")))
 #define KIWI_NOOBF __attribute__((annotate("kiwi_noobf")))
+
+typedef struct {
+  uint32_t magic;
+  uint16_t flags;
+  uint16_t count;
+  uint64_t checksum;
+  uint32_t payload[4];
+} PacketHeader;
 
 static inline uint32_t rotl32(uint32_t v, unsigned n) {
   return (v << n) | (v >> (32u - n));
@@ -42,6 +52,134 @@ KIWI_NOINLINE KIWI_OBF static uint32_t crc32_buf(const uint8_t *data, size_t len
     }
   }
   return ~crc;
+}
+
+KIWI_NOINLINE KIWI_OBF static uint64_t packet_digest(const PacketHeader *hdr) {
+  uint64_t acc = (uint64_t)hdr->magic ^ ((uint64_t)hdr->flags << 16) ^ ((uint64_t)hdr->count << 32);
+  acc += hdr->checksum;
+  for (int i = 0; i < 4; ++i) {
+    acc = (acc * 0x100000001B3ULL) ^ hdr->payload[i];
+  }
+  return acc;
+}
+
+KIWI_NOINLINE KIWI_OBF static uint32_t compare_dispatch(uint16_t a, uint32_t b, uint64_t c) {
+  uint32_t score = 0x1234u;
+  if (a == 0x2A4Cu) score ^= 0x10101u;
+  if (a != 0x1111u) score += 0x2020u;
+  if (b == 0xDEADBEEFu) score ^= 0x303030u;
+  if (b != 0x01020304u) score += 0x4040u;
+  if (c == 0x1122334455667788ULL) score ^= 0x5050505u;
+  if (c != 0x9988776655443322ULL) score += 0x6060u;
+  return score;
+}
+
+KIWI_NOINLINE KIWI_OBF static uint32_t large_switch_70(uint32_t x) {
+  switch (x % 70u) {
+  case 0: return x + 11u;
+  case 1: return x ^ 23u;
+  case 2: return x + 37u;
+  case 3: return x * 3u + 5u;
+  case 4: return x ^ 0x55u;
+  case 5: return x + 101u;
+  case 6: return x ^ 0xAAu;
+  case 7: return x + 211u;
+  case 8: return x * 5u + 17u;
+  case 9: return x ^ 0x1234u;
+  case 10: return x + 307u;
+  case 11: return x ^ 0x4321u;
+  case 12: return x + 409u;
+  case 13: return x * 7u + 29u;
+  case 14: return x ^ 0x5678u;
+  case 15: return x + 503u;
+  case 16: return x ^ 0x8765u;
+  case 17: return x + 601u;
+  case 18: return x * 11u + 41u;
+  case 19: return x ^ 0x9ABCu;
+  case 20: return x + 701u;
+  case 21: return x ^ 0xCBA9u;
+  case 22: return x + 809u;
+  case 23: return x * 13u + 53u;
+  case 24: return x ^ 0x1111u;
+  case 25: return x + 907u;
+  case 26: return x ^ 0x2222u;
+  case 27: return x + 1009u;
+  case 28: return x * 17u + 67u;
+  case 29: return x ^ 0x3333u;
+  case 30: return x + 1103u;
+  case 31: return x ^ 0x4444u;
+  case 32: return x + 1201u;
+  case 33: return x * 19u + 79u;
+  case 34: return x ^ 0x5555u;
+  case 35: return x + 1301u;
+  case 36: return x ^ 0x6666u;
+  case 37: return x + 1409u;
+  case 38: return x * 23u + 89u;
+  case 39: return x ^ 0x7777u;
+  case 40: return x + 1511u;
+  case 41: return x ^ 0x8888u;
+  case 42: return x + 1601u;
+  case 43: return x * 29u + 97u;
+  case 44: return x ^ 0x9999u;
+  case 45: return x + 1709u;
+  case 46: return x ^ 0xAAAAu;
+  case 47: return x + 1801u;
+  case 48: return x * 31u + 107u;
+  case 49: return x ^ 0xBBBBu;
+  case 50: return x + 1901u;
+  case 51: return x ^ 0xCCCCu;
+  case 52: return x + 2003u;
+  case 53: return x * 37u + 113u;
+  case 54: return x ^ 0xDDDDu;
+  case 55: return x + 2111u;
+  case 56: return x ^ 0xEEEEu;
+  case 57: return x + 2203u;
+  case 58: return x * 41u + 127u;
+  case 59: return x ^ 0x1357u;
+  case 60: return x + 2309u;
+  case 61: return x ^ 0x2468u;
+  case 62: return x + 2411u;
+  case 63: return x * 43u + 137u;
+  case 64: return x ^ 0x3579u;
+  case 65: return x + 2503u;
+  case 66: return x ^ 0x468Au;
+  case 67: return x + 2609u;
+  case 68: return x * 47u + 149u;
+  case 69: return x ^ 0x579Bu;
+  default: return x ^ 0xFFFFu;
+  }
+}
+
+KIWI_NOINLINE KIWI_OBF static void simd_mix_u32(uint32_t *dst, const uint32_t *a,
+                                                const uint32_t *b, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    uint32_t x = a[i] ^ 0x5A3C1E79u;
+    uint32_t y = b[i] + 0x13579BDFu;
+    dst[i] = (x + y) ^ (x & y) ^ (x | y);
+  }
+}
+
+KIWI_NOINLINE KIWI_OBF static uint32_t edge_fallbacks(int n) {
+  static void *table[3] = {&&l0, &&l1, &&l2};
+  uint32_t acc = 0x42u;
+  goto *table[n % 3];
+l0:
+  acc += 0x111u;
+  goto done;
+l1:
+  acc ^= 0x222u;
+  goto done;
+l2:
+  acc += 0x333u;
+done: {
+  jmp_buf env;
+  volatile uint32_t res = acc;
+  if (setjmp(env) == 0) {
+    res ^= 0x99u;
+    longjmp(env, 1);
+  }
+  return res;
+}
 }
 
 KIWI_NOINLINE KIWI_OBF static uint64_t state_machine_eval(uint32_t seed, int steps) {
@@ -134,13 +272,23 @@ static const char *kStageTable[2] = {
     "KIWI_STAGE_BETA_8820",
 };
 
+static const uint16_t kWideSecret[] = u"KIWI_UTF16_SECRET_5519";
+
 KIWI_NOINLINE KIWI_OBF static uint32_t verify_secret_strings(void) {
   const char *tok = "KIWI_LLVM_SECRET_TOKEN_9421";
+  const char *aligned_tok = "KIWI_ALIGNED_32BYTE_STACK_SECRET_9911";
+  char buf[96];
+  snprintf(buf, sizeof(buf), "%s:%d", aligned_tok, (int)memcmp(aligned_tok, "KIWI", 4));
   uint32_t c0 = crc32_buf((const uint8_t *)tok, strlen(tok));
   uint32_t c1 = crc32_buf((const uint8_t *)kStageTable[0], strlen(kStageTable[0]));
   uint32_t c2 = crc32_buf((const uint8_t *)kStageTable[1], strlen(kStageTable[1]));
-  printf("str=%s|%s|%s\n", tok, kStageTable[0], kStageTable[1]);
-  return c0 ^ c1 ^ c2;
+  uint32_t c3 = crc32_buf((const uint8_t *)buf, strlen(buf));
+  uint32_t wacc = 0;
+  for (size_t i = 0; kWideSecret[i] != 0; ++i) {
+    wacc = (wacc * 33u) ^ kWideSecret[i];
+  }
+  printf("str=%s|%s|%s|%s|%08x\n", tok, kStageTable[0], kStageTable[1], buf, wacc);
+  return c0 ^ c1 ^ c2 ^ c3 ^ wacc;
 }
 
 int main(void) {
@@ -164,10 +312,34 @@ int main(void) {
   uint32_t ex = excluded_mix(cc, (uint32_t)sm);
   uint32_t sc = verify_secret_strings();
 
+  PacketHeader hdr = {0x4B495749u, 0x2A4Cu, 4u, sm, {cc, ex, sc, (uint32_t)fb}};
+  uint64_t pd = packet_digest(&hdr);
+  uint32_t cd = compare_dispatch(0x2A4Cu, 0xDEADBEEFu, 0x1122334455667788ULL) ^
+                compare_dispatch(0x1111u, 0x01020304u, 0x9988776655443322ULL);
+
+  uint32_t sw = 0;
+  for (uint32_t i = 0; i < 70; ++i) {
+    sw = (sw * 31u) ^ large_switch_70(i + cc);
+  }
+
+  uint32_t va[32], vb[32], vc[32];
+  for (uint32_t i = 0; i < 32; ++i) {
+    va[i] = cc + i * 0x1111u;
+    vb[i] = ex ^ (i * 0x2222u);
+  }
+  simd_mix_u32(vc, va, vb, 32);
+  uint32_t sv = crc32_buf((const uint8_t *)vc, sizeof(vc));
+  uint32_t ef = edge_fallbacks(0) ^ edge_fallbacks(1) ^ edge_fallbacks(2);
+
   printf("chacha=%08x\n", cc);
   printf("sm=%016llx\n", (unsigned long long)sm);
   printf("fib=%llu\n", (unsigned long long)fb);
   printf("ex=%08x\n", ex);
   printf("sc=%08x\n", sc);
+  printf("pd=%016llx\n", (unsigned long long)pd);
+  printf("cd=%08x\n", cd);
+  printf("sw=%08x\n", sw);
+  printf("sv=%08x\n", sv);
+  printf("ef=%08x\n", ef);
   return 0;
 }

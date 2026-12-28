@@ -18,6 +18,8 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
                               std::mt19937_64 &rng) {
   if (F.size() <= 2) return false;
 
+  BasicBlock *Entry = &F.getEntryBlock();
+
   for (BasicBlock &BB : F) {
     if (BB.isEHPad() || BB.hasAddressTaken()) return false;
     Instruction *Term = BB.getTerminator();
@@ -26,9 +28,15 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
         !isa<UnreachableInst>(Term)) {
       return false;
     }
+    for (unsigned s = 0; s < Term->getNumSuccessors(); ++s) {
+      if (Term->getSuccessor(s) == Entry) return false;
+    }
+    for (Instruction &I : BB) {
+      if (auto *PN = dyn_cast<PHINode>(&I)) {
+        if (PN->getType()->isTokenTy()) return false;
+      }
+    }
   }
-
-  BasicBlock *Entry = &F.getEntryBlock();
 
   Instruction *LastAlloca = nullptr;
   for (Instruction &I : *Entry) {
@@ -38,18 +46,24 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
   }
   Instruction *EntrySplit =
       LastAlloca ? LastAlloca->getNextNode() : getFirstNonPHIOrDbgOrLifetimeInst(Entry);
-  if (EntrySplit && EntrySplit != Entry->getTerminator()) {
-    Entry->splitBasicBlock(EntrySplit, "kw.cff.entrybody");
+  bool WillSplitEntry = (EntrySplit && EntrySplit != Entry->getTerminator());
+
+  Instruction *OrigEntryTerm = Entry->getTerminator();
+  if (!WillSplitEntry && !isa<BranchInst>(OrigEntryTerm) && !isa<SwitchInst>(OrigEntryTerm)) {
+    return false;
   }
 
-  Instruction *EntryTermCheck = Entry->getTerminator();
-  if (!isa<BranchInst>(EntryTermCheck) && !isa<SwitchInst>(EntryTermCheck)) return false;
+  size_t PlannedNonEntryCount = (F.size() - 1) + (WillSplitEntry ? 1 : 0);
+  if (PlannedNonEntryCount < 2) return false;
+
+  if (WillSplitEntry) {
+    Entry->splitBasicBlock(EntrySplit, "kw.cff.entrybody");
+  }
 
   std::vector<PHINode *> phis;
   for (BasicBlock &BB : F) {
     for (Instruction &I : BB) {
       if (auto *PN = dyn_cast<PHINode>(&I)) {
-        if (PN->getType()->isTokenTy()) return false;
         phis.push_back(PN);
       }
     }
@@ -89,30 +103,9 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
     if (&BB == Entry) continue;
     origBBs.push_back(&BB);
   }
-  if (origBBs.size() < 2) return false;
 
   DenseMap<BasicBlock *, uint32_t> stateMap;
   stateMap.reserve(static_cast<unsigned>(origBBs.size()));
-
-  auto isFlattenedTarget = [&](BasicBlock *Target) -> bool {
-    for (BasicBlock *B : origBBs) {
-      if (B == Target) return true;
-    }
-    return false;
-  };
-
-  Instruction *EntryTerm = Entry->getTerminator();
-  for (unsigned s = 0; s < EntryTerm->getNumSuccessors(); ++s) {
-    if (!isFlattenedTarget(EntryTerm->getSuccessor(s))) return false;
-  }
-  for (BasicBlock *BB : origBBs) {
-    Instruction *Term = BB->getTerminator();
-    if (isa<BranchInst>(Term) || isa<SwitchInst>(Term)) {
-      for (unsigned s = 0; s < Term->getNumSuccessors(); ++s) {
-        if (!isFlattenedTarget(Term->getSuccessor(s))) return false;
-      }
-    }
-  }
 
   std::vector<uint32_t> stateIds;
   stateIds.reserve(origBBs.size() + decoyStates);
@@ -213,6 +206,7 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
     }
   };
 
+  Instruction *EntryTerm = Entry->getTerminator();
   {
     IRBuilder<> InitB(EntryTerm);
     LoadInst *Seed64 = InitB.CreateLoad(I64, OpaqueSeedGV, true, "kw.cff.seed");

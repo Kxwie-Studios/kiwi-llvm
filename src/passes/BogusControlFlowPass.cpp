@@ -1,7 +1,9 @@
 #include "kiwi_llvm/Passes.hpp"
 #include "kiwi_llvm/ObfUtils.hpp"
 
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -71,14 +73,18 @@ static Value *emitZeroInvariant(IRBuilder<> &B, Module &M, GlobalVariable *SeedG
 
 unsigned runBogusControlFlow(Function &F, Module &M, GlobalVariable *OpaqueSeedGV,
                              GlobalVariable *OpaqueSaltGV, unsigned bcfProb,
-                             std::mt19937_64 &rng) {
+                             unsigned maxLoopDepth, std::mt19937_64 &rng) {
   if (bcfProb == 0) return 0;
+
+  DominatorTree DT(F);
+  LoopInfo LI(DT);
 
   std::vector<BasicBlock *> candidates;
   std::vector<BasicBlock *> origBlocks;
   for (BasicBlock &BB : F) {
     if (&BB == &F.getEntryBlock() || BB.isEHPad() || BB.hasAddressTaken()) continue;
     if (BB.size() < 2) continue;
+    if (LI.getLoopDepth(&BB) > maxLoopDepth) continue;
     candidates.push_back(&BB);
     if ((nextRand(rng) % 100ULL) < bcfProb) {
       origBlocks.push_back(&BB);
@@ -98,6 +104,61 @@ unsigned runBogusControlFlow(Function &F, Module &M, GlobalVariable *OpaqueSeedG
 
     BasicBlock *BodyBB = BB->splitBasicBlock(SplitPt, "kw.bcf.body");
     BasicBlock *TailBB = BodyBB->splitBasicBlock(BodyBB->getTerminator(), "kw.bcf.tail");
+
+    std::vector<Instruction *> pureBeforeDemote;
+    bool bodyIsPure = true;
+    for (Instruction &BI : *BodyBB) {
+      if (BI.isTerminator()) continue;
+      if (isPureCloneableInstruction(BI)) {
+        pureBeforeDemote.push_back(&BI);
+      } else {
+        bodyIsPure = false;
+      }
+    }
+
+    ValueToValueMapTy VMap;
+    BasicBlock *JunkBB = BasicBlock::Create(Ctx, "kw.bcf.junk", &F, TailBB);
+    std::vector<Value *> junkOutputs;
+    {
+      IRBuilder<> CloneB(JunkBB);
+      if (bodyIsPure && !pureBeforeDemote.empty()) {
+        for (Instruction *BI : pureBeforeDemote) {
+          Instruction *CloneI = BI->clone();
+          if (BI->hasName()) {
+            CloneI->setName(BI->getName() + ".kw.junk");
+          }
+          CloneB.Insert(CloneI);
+          VMap[BI] = CloneI;
+          RemapInstruction(CloneI, VMap, RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+          if (CloneI->getType()->isIntegerTy() && CloneI->getType()->getIntegerBitWidth() <= 64) {
+            junkOutputs.push_back(CloneI);
+          }
+        }
+      } else {
+        for (Instruction *BI : pureBeforeDemote) {
+          bool opsAvailable = true;
+          for (const Use &U : BI->operands()) {
+            if (auto *OpI = dyn_cast<Instruction>(U.get())) {
+              if (OpI->getParent() == BodyBB && !VMap.count(OpI)) {
+                opsAvailable = false;
+                break;
+              }
+            }
+          }
+          if (!opsAvailable) continue;
+          Instruction *CloneI = BI->clone();
+          if (BI->hasName()) {
+            CloneI->setName(BI->getName() + ".kw.junk");
+          }
+          CloneB.Insert(CloneI);
+          VMap[BI] = CloneI;
+          RemapInstruction(CloneI, VMap, RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+          if (CloneI->getType()->isIntegerTy() && CloneI->getType()->getIntegerBitWidth() <= 64) {
+            junkOutputs.push_back(CloneI);
+          }
+        }
+      }
+    }
 
     std::vector<Instruction *> escapingDefs;
     for (Instruction &BI : *BodyBB) {
@@ -120,48 +181,6 @@ unsigned runBogusControlFlow(Function &F, Module &M, GlobalVariable *OpaqueSeedG
     }
     for (Instruction *Def : escapingDefs) {
       DemoteRegToStack(*Def, false);
-    }
-
-    bool bodyIsPure = true;
-    for (Instruction &BI : *BodyBB) {
-      if (BI.isTerminator()) continue;
-      if (!isPureCloneableInstruction(BI)) {
-        bodyIsPure = false;
-        break;
-      }
-    }
-
-    ValueToValueMapTy VMap;
-    BasicBlock *JunkBB = nullptr;
-    if (bodyIsPure) {
-      JunkBB = CloneBasicBlock(BodyBB, VMap, ".kw.bcf.junk", &F);
-      for (Instruction &JI : *JunkBB) {
-        RemapInstruction(&JI, VMap, RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
-      }
-      JunkBB->getTerminator()->eraseFromParent();
-    } else {
-      JunkBB = BasicBlock::Create(Ctx, "kw.bcf.junk", &F, TailBB);
-      IRBuilder<> CloneB(JunkBB);
-      for (Instruction &BI : *BodyBB) {
-        if (BI.isTerminator() || !isPureCloneableInstruction(BI)) continue;
-        bool opsAvailable = true;
-        for (const Use &U : BI.operands()) {
-          if (auto *OpI = dyn_cast<Instruction>(U.get())) {
-            if (OpI->getParent() == BodyBB && !VMap.count(OpI)) {
-              opsAvailable = false;
-              break;
-            }
-          }
-        }
-        if (!opsAvailable) continue;
-        Instruction *CloneI = BI.clone();
-        if (BI.hasName()) {
-          CloneI->setName(BI.getName() + ".kw.junk");
-        }
-        CloneB.Insert(CloneI);
-        VMap[&BI] = CloneI;
-        RemapInstruction(CloneI, VMap, RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
-      }
     }
 
     for (Instruction &JI : *JunkBB) {
@@ -191,9 +210,14 @@ unsigned runBogusControlFlow(Function &F, Module &M, GlobalVariable *OpaqueSeedG
       Value *Xor1 = JB.CreateXor(JA, C1, "kw.junk.x1");
       Value *And1 = JB.CreateAnd(JA, JBVal, "kw.junk.a1");
       Value *Shl1 = JB.CreateShl(And1, ConstantInt::get(I64, 1), "kw.junk.s1");
-      Value *Mba1 = JB.CreateAdd(Xor1, Shl1, "kw.junk.m1");
-      Value *Sub1 = JB.CreateSub(Mba1, C2, "kw.junk.sub");
-      (void)insertOpaqueBarrier(JB, M, Sub1, "kw.junk.sink");
+      Value *Acc = JB.CreateSub(JB.CreateAdd(Xor1, Shl1, "kw.junk.m1"), C2, "kw.junk.sub");
+      for (Value *JV : junkOutputs) {
+        Value *Ext = JV->getType()->getIntegerBitWidth() < 64
+                         ? JB.CreateZExt(JV, I64, "kw.junk.zext")
+                         : JV;
+        Acc = JB.CreateXor(Acc, Ext, "kw.junk.fold");
+      }
+      (void)insertOpaqueBarrier(JB, M, Acc, "kw.junk.sink");
       JB.CreateBr(TailBB);
     }
 

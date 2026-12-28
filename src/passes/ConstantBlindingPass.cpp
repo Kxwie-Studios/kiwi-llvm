@@ -21,53 +21,86 @@ unsigned runConstantBlinding(Function &F, Module &M, GlobalVariable *ConstShareG
     ConstantInt *CI;
   };
 
-  std::vector<Site> worklist;
-  worklist.reserve(maxSites);
+  std::vector<Site> userSites;
+  std::vector<Site> obfSites;
+
+  auto considerOperand = [&](Instruction &I, unsigned idx, bool isObf) {
+    auto *CI = dyn_cast<ConstantInt>(I.getOperand(idx));
+    if (!CI) return;
+    Type *Ty = CI->getType();
+    if (!Ty->isIntegerTy(16) && !Ty->isIntegerTy(32) && !Ty->isIntegerTy(64)) return;
+    if (CI->isZero() || CI->isOne() || CI->isAllOnesValue() || CI->isMinusOne()) return;
+    uint64_t val = CI->getZExtValue();
+    if (val < 16ULL) return;
+    if (isObf) {
+      obfSites.push_back({&I, idx, CI});
+    } else {
+      userSites.push_back({&I, idx, CI});
+    }
+  };
 
   for (BasicBlock &BB : F) {
     for (Instruction &I : BB) {
-      if (worklist.size() >= maxSites) break;
+      bool isObf = I.getName().starts_with("kw.");
 
-      bool eligible = false;
       if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
         auto Op = BO->getOpcode();
         if (Op == Instruction::Add || Op == Instruction::Sub || Op == Instruction::Xor ||
             Op == Instruction::And || Op == Instruction::Or || Op == Instruction::Mul) {
-          eligible = true;
+          for (unsigned idx = 0; idx < I.getNumOperands(); ++idx) {
+            considerOperand(I, idx, isObf);
+          }
         }
       } else if (isa<ICmpInst>(&I)) {
-        eligible = true;
-      }
-
-      if (!eligible) continue;
-
-      for (unsigned idx = 0; idx < I.getNumOperands(); ++idx) {
-        if (worklist.size() >= maxSites) break;
-        if (auto *CI = dyn_cast<ConstantInt>(I.getOperand(idx))) {
-          Type *Ty = CI->getType();
-          if (!Ty->isIntegerTy(32) && !Ty->isIntegerTy(64)) continue;
-          if (CI->isZero() || CI->isOne() || CI->isAllOnesValue() || CI->isMinusOne()) continue;
-          uint64_t val = CI->getZExtValue();
-          if (val < 16ULL) continue;
-          worklist.push_back({&I, idx, CI});
+        for (unsigned idx = 0; idx < I.getNumOperands(); ++idx) {
+          considerOperand(I, idx, isObf);
+        }
+      } else if (isa<SelectInst>(&I)) {
+        considerOperand(I, 1, isObf);
+        considerOperand(I, 2, isObf);
+      } else if (isa<StoreInst>(&I)) {
+        considerOperand(I, 0, isObf);
+      } else if (auto *RI = dyn_cast<ReturnInst>(&I)) {
+        if (RI->getReturnValue()) {
+          considerOperand(I, 0, isObf);
+        }
+      } else if (auto *CI = dyn_cast<CallInst>(&I)) {
+        if (CI->isInlineAsm()) continue;
+        Function *Callee = CI->getCalledFunction();
+        if (Callee && (Callee->isIntrinsic() || Callee->getName().starts_with("__kiwi_"))) {
+          continue;
+        }
+        for (unsigned idx = 0; idx < CI->arg_size(); ++idx) {
+          if (CI->paramHasAttr(idx, Attribute::ImmArg)) continue;
+          considerOperand(I, idx, isObf);
         }
       }
     }
   }
 
+  std::vector<Site> worklist;
+  worklist.reserve(maxSites);
+  for (const Site &S : userSites) {
+    if (worklist.size() >= maxSites) break;
+    worklist.push_back(S);
+  }
+  for (const Site &S : obfSites) {
+    if (worklist.size() >= maxSites) break;
+    worklist.push_back(S);
+  }
+
   Type *I64 = Type::getInt64Ty(F.getContext());
-  Type *I32 = Type::getInt32Ty(F.getContext());
 
   for (const Site &S : worklist) {
     IRBuilder<> B(S.Inst);
     Type *Ty = S.CI->getType();
-    bool is32 = Ty->isIntegerTy(32);
+    unsigned Bits = Ty->getIntegerBitWidth();
 
     LoadInst *RawShare = B.CreateLoad(I64, ConstShareGV, true, "kw.cb.sh");
     Value *BarShare64 = insertOpaqueBarrier(B, M, RawShare, "kw.cb.bar");
-    Value *ShareVal = is32 ? B.CreateTrunc(BarShare64, I32, "kw.cb.s32") : BarShare64;
+    Value *ShareVal = (Bits == 64) ? BarShare64 : B.CreateTrunc(BarShare64, Ty, "kw.cb.st");
 
-    uint64_t mask = is32 ? 0xFFFFFFFFULL : 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t mask = (Bits == 64) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << Bits) - 1ULL);
     uint64_t shareNum = ShareInit64 & mask;
     uint64_t cVal = S.CI->getZExtValue() & mask;
     uint64_t siteSalt = (nextRand(rng) | 1ULL) & mask;

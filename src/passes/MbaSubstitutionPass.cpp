@@ -2,6 +2,7 @@
 #include "kiwi_llvm/ObfUtils.hpp"
 
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 
@@ -13,22 +14,39 @@ namespace kiwi_llvm {
 
 namespace {
 
-static Value *wrapAffine(IRBuilder<> &B, Value *Val, std::mt19937_64 &rng) {
+static Value *wrapNonlinearPoly(IRBuilder<> &B, Module &M, Value *Val, std::mt19937_64 &rng) {
   Type *Ty = Val->getType();
-  unsigned Bits = Ty->getIntegerBitWidth();
-  if (Bits < 8 || Bits > 64) return Val;
-  uint64_t A = nextRand(rng) | 1ULL;
-  uint64_t InvA = modInv64(A);
-  uint64_t BConst = nextRand(rng);
-  Value *Enc = B.CreateAdd(B.CreateMul(Val, ConstantInt::get(Ty, A), "kw.mba.am"),
-                           ConstantInt::get(Ty, BConst), "kw.mba.ae");
-  Value *Unb = B.CreateSub(Enc, ConstantInt::get(Ty, BConst), "kw.mba.au");
-  return B.CreateMul(Unb, ConstantInt::get(Ty, InvA), "kw.mba.ad");
+  unsigned Bits = Ty->getScalarSizeInBits();
+  if (Bits != 8 && Bits != 16 && Bits != 32 && Bits != 64) return Val;
+
+  unsigned Half = Bits / 2u;
+  uint64_t Mask = (Bits == 64) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << Bits) - 1ULL);
+  uint64_t HalfMask = (1ULL << Half) - 1ULL;
+
+  uint64_t A0 = (nextRand(rng) | 1ULL) & Mask;
+  uint64_t A1 = (nextRand(rng) | 1ULL) & Mask;
+  uint64_t InvA1 = modInv64(A1) & Mask;
+  uint64_t C = (nextRand(rng) | 1ULL) & HalfMask;
+  uint64_t A2 = (C << Half) & Mask;
+  uint64_t K = (InvA1 * A2) & Mask;
+
+  Constant *CA0 = ConstantInt::get(Ty, A0);
+  Constant *CA1 = ConstantInt::get(Ty, A1);
+  Constant *CA2 = ConstantInt::get(Ty, A2);
+  Constant *CInvA1 = ConstantInt::get(Ty, InvA1);
+  Constant *CK = ConstantInt::get(Ty, K);
+
+  Value *T = B.CreateAdd(B.CreateMul(Val, CA2, "kw.mba.p2"), CA1, "kw.mba.p1");
+  Value *Enc = B.CreateAdd(B.CreateMul(T, Val, "kw.mba.px"), CA0, "kw.mba.pe");
+  Value *Bar = insertOpaqueBarrier(B, M, Enc, "kw.mba.pbar");
+  Value *U = B.CreateMul(B.CreateSub(Bar, CA0, "kw.mba.pu"), CInvA1, "kw.mba.pm");
+  Value *U2 = B.CreateMul(U, U, "kw.mba.psq");
+  return B.CreateSub(U, B.CreateMul(U2, CK, "kw.mba.pk"), "kw.mba.pd");
 }
 
 }
 
-unsigned runMbaSubstitution(Function &F, unsigned densityPct, unsigned depth,
+unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigned depth,
                             std::mt19937_64 &rng) {
   if (densityPct == 0 || depth == 0) return 0;
 
@@ -36,13 +54,21 @@ unsigned runMbaSubstitution(Function &F, unsigned densityPct, unsigned depth,
   unsigned TotalSubs = 0;
 
   for (unsigned round = 0; round < depth && TotalSubs < kMaxSubsPerFunction; ++round) {
-    std::vector<BinaryOperator *> worklist;
+    std::vector<BinaryOperator *> userOps;
+    std::vector<BinaryOperator *> obfOps;
+
     for (BasicBlock &BB : F) {
       for (Instruction &I : BB) {
-        if (TotalSubs + worklist.size() >= kMaxSubsPerFunction) break;
         auto *BO = dyn_cast<BinaryOperator>(&I);
         if (!BO) continue;
-        if (!BO->getType()->isIntegerTy() || BO->getType()->isIntegerTy(1)) continue;
+        Type *Ty = BO->getType();
+        if (!Ty->isIntOrIntVectorTy() || isa<ScalableVectorType>(Ty)) continue;
+        unsigned ScalarBits = Ty->getScalarSizeInBits();
+        if (ScalarBits < 8 || ScalarBits > 64) continue;
+
+        if (isa<UndefValue>(BO->getOperand(0)) || isa<UndefValue>(BO->getOperand(1))) {
+          continue;
+        }
 
         auto Op = BO->getOpcode();
         if (Op != Instruction::Add && Op != Instruction::Sub && Op != Instruction::Xor &&
@@ -52,15 +78,29 @@ unsigned runMbaSubstitution(Function &F, unsigned densityPct, unsigned depth,
 
         if (round == 0) {
           bool isObfOp = BO->getName().starts_with("kw.");
-          if (isObfOp || (nextRand(rng) % 100ULL) < densityPct) {
-            worklist.push_back(BO);
+          if (isObfOp) {
+            obfOps.push_back(BO);
+          } else if ((nextRand(rng) % 100ULL) < densityPct) {
+            userOps.push_back(BO);
           }
         } else {
           if (BO->getName().starts_with("kw.mba.") && (nextRand(rng) % 100ULL) < 35) {
-            worklist.push_back(BO);
+            obfOps.push_back(BO);
           }
         }
       }
+    }
+
+    std::vector<BinaryOperator *> worklist;
+    unsigned Budget = kMaxSubsPerFunction - TotalSubs;
+    worklist.reserve(Budget);
+    for (BinaryOperator *BO : userOps) {
+      if (worklist.size() >= Budget) break;
+      worklist.push_back(BO);
+    }
+    for (BinaryOperator *BO : obfOps) {
+      if (worklist.size() >= Budget) break;
+      worklist.push_back(BO);
     }
 
     for (BinaryOperator *BO : worklist) {
@@ -103,7 +143,7 @@ unsigned runMbaSubstitution(Function &F, unsigned densityPct, unsigned depth,
           Value *AndV = B.CreateAnd(LHS, RHS, "kw.mba.a");
           Value *Raw = B.CreateAdd(XorV, B.CreateShl(AndV, ConstantInt::get(Ty, 1), "kw.mba.s"),
                                    "kw.mba.add5");
-          Replacement = wrapAffine(B, Raw, rng);
+          Replacement = wrapNonlinearPoly(B, M, Raw, rng);
         }
         break;
       }
@@ -135,7 +175,7 @@ unsigned runMbaSubstitution(Function &F, unsigned densityPct, unsigned depth,
           Value *NotR = B.CreateNot(RHS, "kw.mba.not");
           Value *Raw = B.CreateAdd(B.CreateAdd(LHS, NotR, "kw.mba.s1"),
                                    ConstantInt::get(Ty, 1), "kw.mba.sub4");
-          Replacement = wrapAffine(B, Raw, rng);
+          Replacement = wrapNonlinearPoly(B, M, Raw, rng);
         }
         break;
       }
@@ -165,12 +205,12 @@ unsigned runMbaSubstitution(Function &F, unsigned densityPct, unsigned depth,
         } else {
           Value *Raw = B.CreateSub(B.CreateOr(LHS, RHS, "kw.mba.o"),
                                    B.CreateAnd(LHS, RHS, "kw.mba.a"), "kw.mba.xor4");
-          Replacement = wrapAffine(B, Raw, rng);
+          Replacement = wrapNonlinearPoly(B, M, Raw, rng);
         }
         break;
       }
       case Instruction::And: {
-        unsigned v = static_cast<unsigned>(nextRand(rng) % 4u);
+        unsigned v = static_cast<unsigned>(nextRand(rng) % 5u);
         if (v == 0) {
           Value *OrV = B.CreateOr(LHS, RHS, "kw.mba.o");
           Value *XorV = B.CreateXor(LHS, RHS, "kw.mba.x");
@@ -184,15 +224,19 @@ unsigned runMbaSubstitution(Function &F, unsigned densityPct, unsigned depth,
           Value *NotR = B.CreateNot(RHS, "kw.mba.nr");
           Value *OrV = B.CreateOr(NotL, NotR, "kw.mba.o");
           Replacement = B.CreateNot(OrV, "kw.mba.and2");
-        } else {
+        } else if (v == 3) {
           Value *NotL = B.CreateNot(LHS, "kw.mba.nl");
           Value *OrV = B.CreateOr(NotL, RHS, "kw.mba.o");
           Replacement = B.CreateSub(OrV, NotL, "kw.mba.and3");
+        } else {
+          Value *Raw = B.CreateSub(B.CreateOr(LHS, RHS, "kw.mba.o"),
+                                   B.CreateXor(LHS, RHS, "kw.mba.x"), "kw.mba.and4");
+          Replacement = wrapNonlinearPoly(B, M, Raw, rng);
         }
         break;
       }
       case Instruction::Or: {
-        unsigned v = static_cast<unsigned>(nextRand(rng) % 4u);
+        unsigned v = static_cast<unsigned>(nextRand(rng) % 5u);
         if (v == 0) {
           Value *XorV = B.CreateXor(LHS, RHS, "kw.mba.x");
           Value *AndV = B.CreateAnd(LHS, RHS, "kw.mba.a");
@@ -205,11 +249,15 @@ unsigned runMbaSubstitution(Function &F, unsigned densityPct, unsigned depth,
           Value *NotR = B.CreateNot(RHS, "kw.mba.nr");
           Value *OnlyL = B.CreateAnd(LHS, NotR, "kw.mba.ol");
           Replacement = B.CreateAdd(OnlyL, RHS, "kw.mba.or2");
-        } else {
+        } else if (v == 3) {
           Value *NotL = B.CreateNot(LHS, "kw.mba.nl");
           Value *NotR = B.CreateNot(RHS, "kw.mba.nr");
           Value *AndV = B.CreateAnd(NotL, NotR, "kw.mba.a");
           Replacement = B.CreateNot(AndV, "kw.mba.or3");
+        } else {
+          Value *Raw = B.CreateAdd(B.CreateXor(LHS, RHS, "kw.mba.x"),
+                                   B.CreateAnd(LHS, RHS, "kw.mba.a"), "kw.mba.or4");
+          Replacement = wrapNonlinearPoly(B, M, Raw, rng);
         }
         break;
       }

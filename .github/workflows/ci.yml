@@ -19,7 +19,7 @@ jobs:
       - name: Install LLVM ${{ matrix.llvm }} toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg lsb-release cmake ninja-build
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg lsb-release cmake ninja-build python3
           if [ "${{ matrix.llvm }}" = "18" ]; then
             sudo apt-get install -y --no-install-recommends llvm-18-dev llvm-18-tools clang-18 lld-18
           else
@@ -40,6 +40,7 @@ jobs:
       - name: Run full IR verifier and end-to-end test suite
         run: |
           bash tests/run_tests.sh build/libKiwiLlvmPass.so clang-${{ matrix.llvm }} clang++-${{ matrix.llvm }} opt-${{ matrix.llvm }}
+          bash scripts/benchmark.sh build/libKiwiLlvmPass.so clang-${{ matrix.llvm }}
 
   macos-llvm:
     name: macOS ARM64 Homebrew LLVM
@@ -67,3 +68,4 @@ jobs:
           SDKROOT="$(xcrun --show-sdk-path)"
           export SDKROOT
           bash tests/run_tests.sh build/libKiwiLlvmPass.dylib "${LLVM_PREFIX}/bin/clang" "${LLVM_PREFIX}/bin/clang++" "${LLVM_PREFIX}/bin/opt"
+          bash scripts/benchmark.sh build/libKiwiLlvmPass.dylib "${LLVM_PREFIX}/bin/clang"
