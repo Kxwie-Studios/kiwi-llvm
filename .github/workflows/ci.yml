@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux-llvm:
+    name: Linux LLVM ${{ matrix.llvm }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        llvm: [18, 19, 20]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM ${{ matrix.llvm }} toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg lsb-release cmake ninja-build
+          if [ "${{ matrix.llvm }}" = "18" ]; then
+            sudo apt-get install -y --no-install-recommends llvm-18-dev llvm-18-tools clang-18 lld-18
+          else
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-${{ matrix.llvm }} main" | sudo tee /etc/apt/sources.list.d/llvm.list
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends llvm-${{ matrix.llvm }}-dev llvm-${{ matrix.llvm }}-tools clang-${{ matrix.llvm }} lld-${{ matrix.llvm }}
+          fi
+
+      - name: Configure and build plugin
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++-${{ matrix.llvm }} \
+            -DLLVM_DIR=/usr/lib/llvm-${{ matrix.llvm }}/lib/cmake/llvm
+          cmake --build build -j
+
+      - name: Run full IR verifier and end-to-end test suite
+        run: |
+          bash tests/run_tests.sh build/libKiwiLlvmPass.so clang-${{ matrix.llvm }} clang++-${{ matrix.llvm }} opt-${{ matrix.llvm }}
+
+  macos-llvm:
+    name: macOS ARM64 Homebrew LLVM
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Homebrew LLVM
+        run: |
+          brew install llvm cmake ninja
+
+      - name: Configure and build plugin
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER="${LLVM_PREFIX}/bin/clang++" \
+            -DLLVM_DIR="${LLVM_PREFIX}/lib/cmake/llvm"
+          cmake --build build -j
+
+      - name: Run full IR verifier and end-to-end test suite
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          SDKROOT="$(xcrun --show-sdk-path)"
+          export SDKROOT
+          bash tests/run_tests.sh build/libKiwiLlvmPass.dylib "${LLVM_PREFIX}/bin/clang" "${LLVM_PREFIX}/bin/clang++" "${LLVM_PREFIX}/bin/opt"

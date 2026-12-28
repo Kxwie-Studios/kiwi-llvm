@@ -1,0 +1,10 @@
+build/
+dist/
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.lib
+*.pdb
+.DS_Store
