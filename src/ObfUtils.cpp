@@ -68,13 +68,13 @@ StringRef moduleBasename(const Module &M) {
 
 bool supportsRegAsmBarrier(const Module &M) {
   Triple TT(M.getTargetTriple());
-  return TT.isX86_64() || TT.isAArch64() || TT.isRISCV64();
+  return TT.getArch() == Triple::x86_64 || TT.isAArch64() || TT.isRISCV64();
 }
 
 bool supportsRegAsmBarrierForType(const Module &M, Type *Ty) {
   if (!Ty) return false;
   Triple TT(M.getTargetTriple());
-  if (!TT.isX86_64() && !TT.isAArch64() && !TT.isRISCV64()) {
+  if (TT.getArch() != Triple::x86_64 && !TT.isAArch64() && !TT.isRISCV64()) {
     return false;
   }
   if (Ty->isPointerTy()) {
@@ -162,8 +162,8 @@ bool prepareAndValidateForCFG(Function &F, bool &OutModified) {
   if (F.isPresplitCoroutine()) return false;
 
   for (const Argument &Arg : F.args()) {
-    if (Arg.hasSwiftErrorAttr() || Arg.hasSwiftAsyncAttr() || Arg.hasInAllocaAttr() ||
-        Arg.hasPreallocatedAttr()) {
+    if (Arg.hasAttribute(Attribute::SwiftError) || Arg.hasAttribute(Attribute::SwiftAsync) ||
+        Arg.hasAttribute(Attribute::InAlloca) || Arg.hasAttribute(Attribute::Preallocated)) {
       return false;
     }
     if (isUnsafeTypeForDemotion(Arg.getType())) return false;

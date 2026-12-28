@@ -509,7 +509,7 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg,
     IRBuilder<> TB(TryLockBB);
     AtomicCmpXchgInst *CX = TB.CreateAtomicCmpXchg(
         OnceGV, ConstantInt::get(I8, 0), ConstantInt::get(I8, 1), MaybeAlign(1),
-        AtomicOrdering::AcqRel, AtomicOrdering::Acquire);
+        AtomicOrdering::AcquireRelease, AtomicOrdering::Acquire);
     Value *Won = TB.CreateExtractValue(CX, 1, "won");
     TB.CreateCondBr(Won, RunBB, SpinBB);
 
