@@ -73,6 +73,16 @@ bool supportsRegAsmBarrier(const Module &M) {
   return TT.getArch() == Triple::x86_64 || TT.isAArch64() || TT.isRISCV64();
 }
 
+static bool isLegalSimdIntVector(FixedVectorType *FVTy, unsigned &TotalBitsOut) {
+  if (!FVTy || !FVTy->getElementType()->isIntegerTy()) return false;
+  unsigned ElemBits = FVTy->getElementType()->getIntegerBitWidth();
+  if (ElemBits != 8 && ElemBits != 16 && ElemBits != 32 && ElemBits != 64) {
+    return false;
+  }
+  TotalBitsOut = FVTy->getNumElements() * ElemBits;
+  return TotalBitsOut == 64 || TotalBitsOut == 128;
+}
+
 static const char *asmConstraintForType(const Module &M, Type *Ty) {
   if (!Ty) return nullptr;
   Triple TT(M.getTargetTriple());
@@ -92,11 +102,13 @@ static const char *asmConstraintForType(const Module &M, Type *Ty) {
     return (Bits >= 8 && Bits <= PtrBits) ? "=r,0" : nullptr;
   }
   if (auto *FVTy = dyn_cast<FixedVectorType>(Ty)) {
-    if (!FVTy->getElementType()->isIntegerTy()) return nullptr;
-    unsigned ElemBits = FVTy->getElementType()->getIntegerBitWidth();
-    unsigned TotalBits = FVTy->getNumElements() * ElemBits;
-    if (TotalBits == 64 || TotalBits == 128) {
-      if (IsX64) return "=x,0";
+    unsigned TotalBits = 0;
+    if (isLegalSimdIntVector(FVTy, TotalBits)) {
+      // On x86_64, the 'x' constraint maps to VR128 (SSE2 XMM registers), so
+      // only 128-bit integer vectors (<16xi8>/<8xi16>/<4xi32>/<2xi64>) can be
+      // allocated directly. 64-bit vectors are handled in insertOpaqueBarrier
+      // via an i64 bitcast through "=r,0".
+      if (IsX64) return (TotalBits == 128) ? "=x,0" : nullptr;
       if (IsArm64) return "=w,0";
     }
   }
@@ -104,11 +116,44 @@ static const char *asmConstraintForType(const Module &M, Type *Ty) {
 }
 
 bool supportsRegAsmBarrierForType(const Module &M, Type *Ty) {
-  return asmConstraintForType(M, Ty) != nullptr;
+  if (asmConstraintForType(M, Ty) != nullptr) return true;
+  Triple TT(M.getTargetTriple());
+  if (TT.getArch() == Triple::x86_64) {
+    if (auto *FVTy = dyn_cast_or_null<FixedVectorType>(Ty)) {
+      unsigned TotalBits = 0;
+      return isLegalSimdIntVector(FVTy, TotalBits) && TotalBits == 64;
+    }
+  }
+  return false;
 }
 
 Value *insertOpaqueBarrier(IRBuilder<> &B, Module &M, Value *V, const Twine &Name) {
   Type *Ty = V->getType();
+  Triple TT(M.getTargetTriple());
+  if (TT.getArch() == Triple::x86_64) {
+    if (auto *FVTy = dyn_cast<FixedVectorType>(Ty)) {
+      unsigned TotalBits = 0;
+      if (isLegalSimdIntVector(FVTy, TotalBits) && TotalBits == 64) {
+        Type *I64 = Type::getInt64Ty(M.getContext());
+        Value *AsInt = B.CreateBitCast(V, I64, Name + ".i64");
+        FunctionType *AsmTy = FunctionType::get(I64, {I64}, false);
+        InlineAsm *IA = InlineAsm::get(AsmTy, "", "=r,0", true);
+        Value *Bar = B.CreateCall(AsmTy, IA, {AsInt}, Name + ".bar");
+        return B.CreateBitCast(Bar, Ty, Name);
+      }
+      // Guard against functions compiled with -sse/-sse2 target-features.
+      if (BasicBlock *BB = B.GetInsertBlock()) {
+        if (Function *Fn = BB->getParent()) {
+          if (Fn->hasFnAttribute("target-features")) {
+            StringRef Feats = Fn->getFnAttribute("target-features").getValueAsString();
+            if (Feats.contains("-sse2") || Feats.contains("-sse,") || Feats.ends_with("-sse")) {
+              return V;
+            }
+          }
+        }
+      }
+    }
+  }
   const char *Constraint = asmConstraintForType(M, Ty);
   if (!Constraint) {
     return V;
