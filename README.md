@@ -100,6 +100,18 @@ void diagnostic_log(const char *msg) { ... }
 | `KIWI_LLVM_STATS` | `0` | Print per-module pass counts and BB/instruction growth to stderr when set to `1`. |
 | `KIWI_LLVM_REPORT` | empty | Write metrics JSON to a file, append per-TU lines when ending in `.jsonl`, or write per-module files into a directory ending in `/`. |
 
+## Benchmark
+
+Measured with `bash scripts/benchmark.sh` on Ubuntu 24.04 x86_64 with Clang 20 (`-O2 -fPIE`, `KIWI_LLVM_SEED=202604`, 400k-iteration compute kernel):
+
+| Preset | Binary size | Size ratio | BB delta | IR instructions | Runtime (`ns/op`) | Slowdown | Secret leaks |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `baseline` | `16,816 B` | `1.00x` | `-` | `-` | `9.35 ns` | `1.00x` | yes |
+| `light` | `33,648 B` | `2.00x` | `131 -> 131` | `680 -> 3,862` | `19.79 ns` | `2.12x` | yes (`str` off) |
+| `balanced` | `58,656 B` | `3.49x` | `135 -> 186` | `836 -> 10,123` | `18.29 ns` | `1.96x` | no |
+| `standard` | `70,944 B` | `4.22x` | `135 -> 190` | `836 -> 12,704` | `19.29 ns` | `2.06x` | no |
+| `strong` | `95,520 B` | `5.68x` | `135 -> 207` | `836 -> 18,918` | `25.63 ns` | `2.74x` | no |
+
 ## Build
 
 Requires CMake 3.20+, Ninja or Make, and LLVM development headers (`18` through `23`).
