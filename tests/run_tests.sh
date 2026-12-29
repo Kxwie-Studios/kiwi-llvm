@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
-echo "=== kiwi-llvm v1.1.0 verification suite ==="
+echo "=== kiwi-llvm v1.2.0 verification suite ==="
 echo "plugin : $PLUGIN"
 echo "clang  : $($CLANG --version | head -n 1)"
 echo "opt    : $($OPT --version | head -n 1)"
@@ -41,12 +41,37 @@ grep -q "kw.mba." "$TMPDIR/c_kiwi-obf.ll"
 grep -q "kw.mba.pbar" "$TMPDIR/c_kiwi-obf.ll"
 grep -q "__kiwi_str_stack_dec_" "$TMPDIR/c_kiwi-obf.ll"
 grep -q "__kiwi_str_wipe_" "$TMPDIR/c_kiwi-obf.ll"
+grep -q "__kiwi_key_init_" "$TMPDIR/c_kiwi-obf.ll"
 grep -q "__kiwi_str_init_" "$TMPDIR/cpp_kiwi-obf.ll"
+grep -q "__kiwi_key_init_" "$TMPDIR/cpp_kiwi-obf.ll"
 grep -q "cmpxchg" "$TMPDIR/cpp_kiwi-obf.ll"
 KIWI_LLVM_SEED=202604 KIWI_LLVM_STR_MODE=ctor "$OPT" -load-pass-plugin="$PLUGIN" \
   -passes="verify,kiwi-str,verify" -S "$TMPDIR/c_base.ll" -o "$TMPDIR/c_str_ctor.ll"
 grep -q "__kiwi_str_init_" "$TMPDIR/c_str_ctor.ll"
-echo "[ok] IR verified for all 10 passes (CFF+decoys, IBR, ICall, GEP, CMP, poly-MBA, stack-wipe + atomic ctor strings)"
+grep -q "__kiwi_key_init_" "$TMPDIR/c_str_ctor.ll"
+
+TRIPLE_LINE="$(grep -m 1 '^target triple =' "$TMPDIR/c_base.ll" || true)"
+cat > "$TMPDIR/simd_ir.ll" << EOF
+${TRIPLE_LINE}
+define <4 x i32> @simd_poly_test(<4 x i32> %a, <4 x i32> %b) {
+entry:
+  %v0 = add <4 x i32> %a, %b
+  %v1 = xor <4 x i32> %v0, %a
+  %v2 = sub <4 x i32> %v1, %b
+  %v3 = and <4 x i32> %v2, %v0
+  %v4 = or <4 x i32> %v3, %v1
+  %v5 = add <4 x i32> %v4, %v2
+  %v6 = xor <4 x i32> %v5, %v3
+  %v7 = sub <4 x i32> %v6, %v4
+  %v8 = add <4 x i32> %v7, %v5
+  %v9 = xor <4 x i32> %v8, %v6
+  ret <4 x i32> %v9
+}
+EOF
+KIWI_LLVM_SEED=202604 KIWI_LLVM_MBA_DENSITY=100 "$OPT" -load-pass-plugin="$PLUGIN" \
+  -passes="verify,kiwi-mba,verify" -S "$TMPDIR/simd_ir.ll" -o "$TMPDIR/simd_mba.ll"
+grep -qE '"=(x|w),0"' "$TMPDIR/simd_mba.ll"
+echo "[ok] IR verified for all 10 passes (runtime key ctor, SIMD barriers, CFF+decoys, IBR, ICall, GEP, CMP, poly-MBA, stack-wipe + atomic ctor strings)"
 
 KIWI_LLVM_SEED=202604 "$OPT" -load-pass-plugin="$PLUGIN" \
   -passes="verify,kiwi-obf,verify,kiwi-obf,verify" -S "$TMPDIR/c_base.ll" -o "$TMPDIR/c_idem.ll"
@@ -228,4 +253,41 @@ if [ -f "$TMPDIR/o0_skip.json" ]; then
 fi
 echo "[ok] -O0 pass execution and KIWI_LLVM_SKIP_O0=true verified"
 
-echo "=== ALL KIWI-LLVM v1.1.0 TESTS PASSED ==="
+if [ "$(uname -s)" = "Linux" ] && command -v lld >/dev/null 2>&1; then
+  echo "[run] C Full LTO & ThinLTO (-flto / -flto=thin)"
+  for lto_flag in -flto -flto=thin; do
+    tag="${lto_flag#-}"
+    tag="${tag/=/-}"
+    KIWI_LLVM_SEED=202604 KIWI_LLVM_PRESET=balanced \
+      "$CLANG" -O2 -fPIE "$lto_flag" -fuse-ld=lld -fpass-plugin="$PLUGIN" \
+      "$SCRIPT_DIR/test_suite.c" -o "$TMPDIR/c_${tag}"
+    "$TMPDIR/c_${tag}" > "$TMPDIR/c_${tag}.out"
+    diff -u "$TMPDIR/c_base.out" "$TMPDIR/c_${tag}.out"
+    if grep -aFq "KIWI_LLVM_SECRET_TOKEN_9421" "$TMPDIR/c_${tag}"; then
+      echo "FAIL: ${lto_flag} leaked plaintext secret string" >&2
+      exit 1
+    fi
+  done
+  echo "[ok] Full LTO and ThinLTO builds verified"
+fi
+
+if command -v rustc >/dev/null 2>&1; then
+  CLANG_MAJOR="$("$CLANG" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | cut -d. -f1)"
+  RUST_LLVM_MAJOR="$(rustc -vV | awk '/LLVM version:/ {print $3}' | cut -d. -f1)"
+  if [ -n "$CLANG_MAJOR" ] && [ "$CLANG_MAJOR" = "$RUST_LLVM_MAJOR" ] && rustc -Z help >/dev/null 2>&1; then
+    echo "[run] Nightly Rust -Z llvm-plugins smoke test (LLVM ${RUST_LLVM_MAJOR})"
+    rustc -O "$SCRIPT_DIR/test_rust.rs" -o "$TMPDIR/rust_base"
+    "$TMPDIR/rust_base" > "$TMPDIR/rust_base.out"
+    KIWI_LLVM_SEED=202604 KIWI_LLVM_PRESET=balanced \
+      rustc -O -Z "llvm-plugins=$(realpath "$PLUGIN")" "$SCRIPT_DIR/test_rust.rs" -o "$TMPDIR/rust_obf"
+    "$TMPDIR/rust_obf" > "$TMPDIR/rust_obf.out"
+    diff -u "$TMPDIR/rust_base.out" "$TMPDIR/rust_obf.out"
+    if grep -aFq "KIWI_RUST_SECRET_TOKEN_7331" "$TMPDIR/rust_obf"; then
+      echo "FAIL: Rust obfuscated binary leaked plaintext secret" >&2
+      exit 1
+    fi
+    echo "[ok] Rust llvm-plugins smoke test verified"
+  fi
+fi
+
+echo "=== ALL KIWI-LLVM v1.2.0 TESTS PASSED ==="

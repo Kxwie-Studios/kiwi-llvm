@@ -15,6 +15,7 @@
 #include <random>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace kiwi_llvm {
 
@@ -44,8 +45,22 @@ bool supportsRegAsmBarrierForType(const llvm::Module &M, llvm::Type *Ty);
 llvm::Value *insertOpaqueBarrier(llvm::IRBuilder<> &B, llvm::Module &M, llvm::Value *V,
                                  const llvm::Twine &Name = "kw.bar");
 
+struct RuntimeKeySlot {
+  llvm::GlobalVariable *GV = nullptr;
+  uint64_t TargetVal = 0;
+};
+
 llvm::GlobalVariable *getOrCreateObfGlobal(llvm::Module &M, llvm::Type *Ty, uint64_t InitVal,
                                            llvm::StringRef Prefix);
+
+llvm::GlobalVariable *getOrCreateRuntimeKeyGlobal(llvm::Module &M, llvm::Type *Ty,
+                                                  uint64_t TargetVal, llvm::StringRef Prefix,
+                                                  std::vector<RuntimeKeySlot> &KeySlots,
+                                                  std::mt19937_64 &rng);
+
+llvm::Function *emitRuntimeKeyInit(llvm::Module &M,
+                                   const std::vector<RuntimeKeySlot> &KeySlots,
+                                   std::mt19937_64 &rng);
 
 llvm::Value *createRotl32(llvm::IRBuilder<> &B, llvm::Value *V, unsigned Shift);
 

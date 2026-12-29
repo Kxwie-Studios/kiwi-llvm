@@ -3,11 +3,13 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #if LLVM_VERSION_MAJOR >= 17
 #include "llvm/TargetParser/Triple.h"
 #else
@@ -71,32 +73,63 @@ bool supportsRegAsmBarrier(const Module &M) {
   return TT.getArch() == Triple::x86_64 || TT.isAArch64() || TT.isRISCV64();
 }
 
-bool supportsRegAsmBarrierForType(const Module &M, Type *Ty) {
-  if (!Ty) return false;
+static const char *asmConstraintForType(const Module &M, Type *Ty) {
+  if (!Ty) return nullptr;
   Triple TT(M.getTargetTriple());
-  if (TT.getArch() != Triple::x86_64 && !TT.isAArch64() && !TT.isRISCV64()) {
-    return false;
+  bool IsX64 = TT.getArch() == Triple::x86_64;
+  bool IsArm64 = TT.isAArch64();
+  bool IsRiscv64 = TT.isRISCV64();
+  if (!IsX64 && !IsArm64 && !IsRiscv64) {
+    return nullptr;
   }
   if (Ty->isPointerTy()) {
-    return true;
+    return "=r,0";
   }
-  if (!Ty->isIntegerTy()) {
-    return false;
+  if (Ty->isIntegerTy()) {
+    unsigned Bits = Ty->getIntegerBitWidth();
+    unsigned PtrBits = M.getDataLayout().getPointerSizeInBits(0);
+    if (PtrBits == 0) PtrBits = 64;
+    return (Bits >= 8 && Bits <= PtrBits) ? "=r,0" : nullptr;
   }
-  unsigned Bits = Ty->getIntegerBitWidth();
-  unsigned PtrBits = M.getDataLayout().getPointerSizeInBits(0);
-  if (PtrBits == 0) PtrBits = 64;
-  return Bits >= 8 && Bits <= PtrBits;
+  if (auto *FVTy = dyn_cast<FixedVectorType>(Ty)) {
+    if (!FVTy->getElementType()->isIntegerTy()) return nullptr;
+    unsigned ElemBits = FVTy->getElementType()->getIntegerBitWidth();
+    unsigned TotalBits = FVTy->getNumElements() * ElemBits;
+    if (TotalBits == 64 || TotalBits == 128) {
+      if (IsX64) return "=x,0";
+      if (IsArm64) return "=w,0";
+    }
+  }
+  return nullptr;
+}
+
+bool supportsRegAsmBarrierForType(const Module &M, Type *Ty) {
+  return asmConstraintForType(M, Ty) != nullptr;
 }
 
 Value *insertOpaqueBarrier(IRBuilder<> &B, Module &M, Value *V, const Twine &Name) {
   Type *Ty = V->getType();
-  if (!supportsRegAsmBarrierForType(M, Ty)) {
+  const char *Constraint = asmConstraintForType(M, Ty);
+  if (!Constraint) {
     return V;
   }
   FunctionType *AsmTy = FunctionType::get(Ty, {Ty}, false);
-  InlineAsm *IA = InlineAsm::get(AsmTy, "", "=r,0", true);
+  InlineAsm *IA = InlineAsm::get(AsmTy, "", Constraint, true);
   return B.CreateCall(AsmTy, IA, {V}, Name);
+}
+
+static uint64_t rotl64Host(uint64_t v, unsigned r) {
+  r &= 63u;
+  return r ? ((v << r) | (v >> (64u - r))) : v;
+}
+
+static Value *createRotr64(IRBuilder<> &B, Value *V, unsigned r) {
+  r &= 63u;
+  if (r == 0) return V;
+  Type *I64 = V->getType();
+  Value *R = B.CreateLShr(V, ConstantInt::get(I64, r), "kw.rr.r");
+  Value *L = B.CreateShl(V, ConstantInt::get(I64, 64u - r), "kw.rr.l");
+  return B.CreateOr(R, L, "kw.rr.o");
 }
 
 GlobalVariable *getOrCreateObfGlobal(Module &M, Type *Ty, uint64_t InitVal, StringRef Prefix) {
@@ -113,6 +146,124 @@ GlobalVariable *getOrCreateObfGlobal(Module &M, Type *Ty, uint64_t InitVal, Stri
                                 ConstantInt::get(Ty, InitVal), Name);
   GV->setAlignment(Align(8));
   return GV;
+}
+
+GlobalVariable *getOrCreateRuntimeKeyGlobal(Module &M, Type *Ty, uint64_t TargetVal,
+                                            StringRef Prefix,
+                                            std::vector<RuntimeKeySlot> &KeySlots,
+                                            std::mt19937_64 &rng) {
+  uint64_t DummyVal = nextRand(rng) | 1ULL;
+  if (DummyVal == TargetVal) {
+    DummyVal ^= 0xA5A55A5A3C3CC3C3ULL;
+  }
+  uint64_t Tag = splitmix64(TargetVal ^ fnv1a64(Prefix) ^ 0xC6A4A7935BD1E995ULL);
+  std::string Name = (Prefix + "." + toHex64(Tag)).str();
+  while (M.getNamedGlobal(Name)) {
+    Tag = splitmix64(Tag ^ 0x517CC1B727220A95ULL);
+    Name = (Prefix + "." + toHex64(Tag)).str();
+  }
+  auto *GV = new GlobalVariable(M, Ty, false, GlobalValue::InternalLinkage,
+                                ConstantInt::get(Ty, DummyVal), Name);
+  GV->setAlignment(Align(8));
+  KeySlots.push_back({GV, TargetVal});
+  return GV;
+}
+
+Function *emitRuntimeKeyInit(Module &M, const std::vector<RuntimeKeySlot> &KeySlots,
+                             std::mt19937_64 &rng) {
+  if (KeySlots.empty()) return nullptr;
+  LLVMContext &Ctx = M.getContext();
+  Type *VoidTy = Type::getVoidTy(Ctx);
+  Type *I8 = Type::getInt8Ty(Ctx);
+  Type *I64 = Type::getInt64Ty(Ctx);
+  std::string Suffix = toHex64(nextRand(rng));
+
+  auto *OnceGV = new GlobalVariable(M, I8, false, GlobalValue::InternalLinkage,
+                                    ConstantInt::get(I8, 0), "kw.key.once." + Suffix);
+  OnceGV->setAlignment(Align(1));
+
+  FunctionType *InitFTy = FunctionType::get(VoidTy, false);
+  Function *InitFn = Function::Create(InitFTy, GlobalValue::InternalLinkage,
+                                      "__kiwi_key_init_" + Suffix, &M);
+  InitFn->addFnAttr(Attribute::NoInline);
+  InitFn->addFnAttr("kiwi.obfuscated");
+
+  BasicBlock *EntryBB = BasicBlock::Create(Ctx, "entry", InitFn);
+  BasicBlock *TryLockBB = BasicBlock::Create(Ctx, "trylock", InitFn);
+  BasicBlock *RunBB = BasicBlock::Create(Ctx, "derive", InitFn);
+  BasicBlock *SpinBB = BasicBlock::Create(Ctx, "spin", InitFn);
+  BasicBlock *DoneBB = BasicBlock::Create(Ctx, "done", InitFn);
+
+  IRBuilder<> EB(EntryBB);
+  LoadInst *InitSt = EB.CreateLoad(I8, OnceGV, "st");
+  InitSt->setAtomic(AtomicOrdering::Acquire);
+  InitSt->setAlignment(Align(1));
+  EB.CreateCondBr(EB.CreateICmpEQ(InitSt, ConstantInt::get(I8, 2), "is_done"), DoneBB,
+                  TryLockBB);
+
+  IRBuilder<> TB(TryLockBB);
+  AtomicCmpXchgInst *CX = TB.CreateAtomicCmpXchg(
+      OnceGV, ConstantInt::get(I8, 0), ConstantInt::get(I8, 1), MaybeAlign(1),
+      AtomicOrdering::AcquireRelease, AtomicOrdering::Acquire);
+  Value *Won = TB.CreateExtractValue(CX, 1, "won");
+  TB.CreateCondBr(Won, RunBB, SpinBB);
+
+  IRBuilder<> RB(RunBB);
+  for (const RuntimeKeySlot &Slot : KeySlots) {
+    uint64_t V = Slot.TargetVal;
+    unsigned Form = static_cast<unsigned>(nextRand(rng) % 3u);
+    Value *Derived = nullptr;
+    if (Form == 0) {
+      unsigned R = 5u + static_cast<unsigned>(nextRand(rng) % 53u);
+      uint64_t S1 = nextRand(rng) | 1ULL;
+      uint64_t S2 = nextRand(rng) | 1ULL;
+      uint64_t S0 = rotl64Host(V ^ S2, R) ^ S1;
+      Value *B0 = insertOpaqueBarrier(RB, M, ConstantInt::get(I64, S0), "kw.ks0");
+      Value *B1 = insertOpaqueBarrier(RB, M, ConstantInt::get(I64, S1), "kw.ks1");
+      Value *X = RB.CreateXor(B0, B1, "kw.kx");
+      Derived = RB.CreateXor(createRotr64(RB, X, R), ConstantInt::get(I64, S2), "kw.kd");
+    } else if (Form == 1) {
+      uint64_t Mul = nextRand(rng) | 1ULL;
+      uint64_t Inv = modInv64(Mul);
+      uint64_t S1 = nextRand(rng) | 1ULL;
+      uint64_t S2 = nextRand(rng) | 1ULL;
+      uint64_t S0 = (V ^ S1) * Mul + S2;
+      Value *B0 = insertOpaqueBarrier(RB, M, ConstantInt::get(I64, S0), "kw.ks0");
+      Value *B2 = insertOpaqueBarrier(RB, M, ConstantInt::get(I64, S2), "kw.ks2");
+      Value *Diff = RB.CreateSub(B0, B2, "kw.ksub");
+      Value *Prod = RB.CreateMul(Diff, ConstantInt::get(I64, Inv), "kw.kmul");
+      Derived = RB.CreateXor(Prod, ConstantInt::get(I64, S1), "kw.kd");
+    } else {
+      unsigned R = 5u + static_cast<unsigned>(nextRand(rng) % 53u);
+      uint64_t S1 = nextRand(rng) | 1ULL;
+      uint64_t S2 = nextRand(rng) | 1ULL;
+      uint64_t S0 = (rotl64Host(V, R) + S1) ^ S2;
+      Value *B0 = insertOpaqueBarrier(RB, M, ConstantInt::get(I64, S0), "kw.ks0");
+      Value *B1 = insertOpaqueBarrier(RB, M, ConstantInt::get(I64, S1), "kw.ks1");
+      Value *X = RB.CreateSub(RB.CreateXor(B0, ConstantInt::get(I64, S2), "kw.kx"), B1, "kw.ksub");
+      Derived = createRotr64(RB, X, R);
+    }
+    if (Slot.GV->getValueType() != I64) {
+      Derived = RB.CreateTruncOrBitCast(Derived, Slot.GV->getValueType(), "kw.kcast");
+    }
+    RB.CreateStore(Derived, Slot.GV, true);
+  }
+  StoreInst *DoneSt = RB.CreateStore(ConstantInt::get(I8, 2), OnceGV);
+  DoneSt->setAtomic(AtomicOrdering::Release);
+  DoneSt->setAlignment(Align(1));
+  RB.CreateBr(DoneBB);
+
+  IRBuilder<> SB(SpinBB);
+  LoadInst *SpinSt = SB.CreateLoad(I8, OnceGV, "spin.st");
+  SpinSt->setAtomic(AtomicOrdering::Acquire);
+  SpinSt->setAlignment(Align(1));
+  SB.CreateCondBr(SB.CreateICmpEQ(SpinSt, ConstantInt::get(I8, 2), "spin.done"), DoneBB, SpinBB);
+
+  IRBuilder<> DB(DoneBB);
+  DB.CreateRetVoid();
+
+  appendToGlobalCtors(M, InitFn, 100);
+  return InitFn;
 }
 
 Value *createRotl32(IRBuilder<> &B, Value *V, unsigned Shift) {

@@ -34,6 +34,68 @@ struct StringTarget {
   uint64_t Step;
 };
 
+struct StringCipherSpec {
+  unsigned variant = 0;
+  unsigned rounds = 1;
+  unsigned shiftA = 8;
+  unsigned shiftB = 16;
+  unsigned shiftStep = 7;
+  uint64_t mixMul = 1;
+  uint64_t idxMul = 1;
+};
+
+static StringCipherSpec makeCipherSpec(std::mt19937_64 &rng) {
+  StringCipherSpec S;
+  S.variant = static_cast<unsigned>(nextRand(rng) % 3u);
+  S.rounds = 1u + static_cast<unsigned>(nextRand(rng) % 2u);
+  S.shiftA = 5u + static_cast<unsigned>(nextRand(rng) % 9u);
+  S.shiftB = 14u + static_cast<unsigned>(nextRand(rng) % 12u);
+  S.shiftStep = 3u + static_cast<unsigned>(nextRand(rng) % 9u);
+  S.mixMul = ((nextRand(rng) ^ 0xBF58476D1CE4E5B9ULL) | 1ULL);
+  S.idxMul = ((nextRand(rng) & 0xFEULL) | 1ULL);
+  return S;
+}
+
+static uint64_t advanceStringCipher(uint64_t State, uint64_t Step, const StringCipherSpec &S) {
+  for (unsigned r = 0; r < S.rounds; ++r) {
+    if (S.variant == 0) {
+      State = (State + Step) ^ (State >> S.shiftStep);
+    } else if (S.variant == 1) {
+      uint64_t A = State * S.mixMul + Step;
+      State = A ^ (A >> S.shiftStep);
+    } else {
+      uint64_t X = State ^ Step;
+      uint64_t Rot = (X << S.shiftStep) | (X >> (64u - S.shiftStep));
+      State = Rot + S.mixMul;
+    }
+  }
+  return State;
+}
+
+static Value *emitAdvanceStringCipher(IRBuilder<> &BB, Value *St, Value *StepArg,
+                                      const StringCipherSpec &S) {
+  Type *I64 = St->getType();
+  Value *Cur = St;
+  for (unsigned r = 0; r < S.rounds; ++r) {
+    if (S.variant == 0) {
+      Cur = BB.CreateXor(BB.CreateAdd(Cur, StepArg, "st.add"),
+                         BB.CreateLShr(Cur, ConstantInt::get(I64, S.shiftStep), "st.shr"),
+                         "st.next");
+    } else if (S.variant == 1) {
+      Value *P = BB.CreateMul(Cur, ConstantInt::get(I64, S.mixMul), "st.mul");
+      Value *A = BB.CreateAdd(P, StepArg, "st.add");
+      Cur = BB.CreateXor(A, BB.CreateLShr(A, ConstantInt::get(I64, S.shiftStep), "st.shr"),
+                         "st.next");
+    } else {
+      Value *X = BB.CreateXor(Cur, StepArg, "st.x");
+      Value *L = BB.CreateShl(X, ConstantInt::get(I64, S.shiftStep), "st.rl");
+      Value *R = BB.CreateLShr(X, ConstantInt::get(I64, 64u - S.shiftStep), "st.rr");
+      Cur = BB.CreateAdd(BB.CreateOr(L, R, "st.rot"), ConstantInt::get(I64, S.mixMul), "st.next");
+    }
+  }
+  return Cur;
+}
+
 static bool isNonCapturingStdlibName(StringRef Name) {
   return Name == "strlen" || Name == "strcmp" || Name == "strncmp" || Name == "memcmp" ||
          Name == "printf" || Name == "fprintf" || Name == "puts" || Name == "fputs" ||
@@ -137,7 +199,8 @@ static void classifyUsers(const Value *V, const PassConfig &Cfg, bool IgnoreOver
   }
 }
 
-static Function *createInPlaceDecryptHelper(Module &M, StringRef Suffix) {
+static Function *createInPlaceDecryptHelper(Module &M, StringRef Suffix,
+                                            const StringCipherSpec &Spec) {
   LLVMContext &Ctx = M.getContext();
   Type *VoidTy = Type::getVoidTy(Ctx);
   Type *PtrTy = PointerType::getUnqual(Ctx);
@@ -148,7 +211,6 @@ static Function *createInPlaceDecryptHelper(Module &M, StringRef Suffix) {
   Function *Fn = Function::Create(FTy, GlobalValue::InternalLinkage,
                                   ("__kiwi_str_dec_" + Suffix).str(), &M);
   Fn->addFnAttr(Attribute::NoInline);
-  Fn->addFnAttr("kiwi.obfuscated");
 
   auto ArgIt = Fn->arg_begin();
   Argument *BufArg = &*ArgIt++;
@@ -172,16 +234,18 @@ static Function *createInPlaceDecryptHelper(Module &M, StringRef Suffix) {
   HB.CreateCondBr(HB.CreateICmpULT(IdxPhi, LenArg, "cond"), LoopBody, ExitBB);
 
   IRBuilder<> BB(LoopBody);
-  Value *M0 = BB.CreateXor(StPhi, BB.CreateLShr(StPhi, ConstantInt::get(I64, 8), "s1"), "m0");
-  Value *M1 = BB.CreateXor(M0, BB.CreateLShr(StPhi, ConstantInt::get(I64, 16), "s2"), "m1");
-  Value *Mask = BB.CreateTrunc(M1, I8, "mask");
+  Value *M0 =
+      BB.CreateXor(StPhi, BB.CreateLShr(StPhi, ConstantInt::get(I64, Spec.shiftA), "s1"), "m0");
+  Value *M1 =
+      BB.CreateXor(M0, BB.CreateLShr(StPhi, ConstantInt::get(I64, Spec.shiftB), "s2"), "m1");
+  Value *IdxMix = BB.CreateMul(IdxPhi, ConstantInt::get(I64, Spec.idxMul), "im");
+  Value *Mask = BB.CreateTrunc(BB.CreateAdd(M1, IdxMix, "m2"), I8, "mask");
 
   Value *ElemPtr = BB.CreateInBoundsGEP(I8, BufArg, IdxPhi, "p");
   LoadInst *Cur = BB.CreateLoad(I8, ElemPtr, true, "cur");
   BB.CreateStore(BB.CreateXor(Cur, Mask, "dec"), ElemPtr, true);
 
-  Value *StNext = BB.CreateXor(BB.CreateAdd(StPhi, StepArg, "st.add"),
-                               BB.CreateLShr(StPhi, ConstantInt::get(I64, 7), "st.shr"), "st.next");
+  Value *StNext = emitAdvanceStringCipher(BB, StPhi, StepArg, Spec);
   Value *IdxNext = BB.CreateAdd(IdxPhi, ConstantInt::get(I64, 1), "i.next");
   IdxPhi->addIncoming(IdxNext, LoopBody);
   StPhi->addIncoming(StNext, LoopBody);
@@ -192,7 +256,8 @@ static Function *createInPlaceDecryptHelper(Module &M, StringRef Suffix) {
   return Fn;
 }
 
-static Function *createCopyDecryptHelper(Module &M, StringRef Suffix) {
+static Function *createCopyDecryptHelper(Module &M, StringRef Suffix,
+                                         const StringCipherSpec &Spec) {
   LLVMContext &Ctx = M.getContext();
   Type *VoidTy = Type::getVoidTy(Ctx);
   Type *PtrTy = PointerType::getUnqual(Ctx);
@@ -203,7 +268,6 @@ static Function *createCopyDecryptHelper(Module &M, StringRef Suffix) {
   Function *Fn = Function::Create(FTy, GlobalValue::InternalLinkage,
                                   ("__kiwi_str_stack_dec_" + Suffix).str(), &M);
   Fn->addFnAttr(Attribute::NoInline);
-  Fn->addFnAttr("kiwi.obfuscated");
 
   auto ArgIt = Fn->arg_begin();
   Argument *DstArg = &*ArgIt++;
@@ -228,17 +292,19 @@ static Function *createCopyDecryptHelper(Module &M, StringRef Suffix) {
   HB.CreateCondBr(HB.CreateICmpULT(IdxPhi, LenArg, "cond"), LoopBody, ExitBB);
 
   IRBuilder<> BB(LoopBody);
-  Value *M0 = BB.CreateXor(StPhi, BB.CreateLShr(StPhi, ConstantInt::get(I64, 8), "s1"), "m0");
-  Value *M1 = BB.CreateXor(M0, BB.CreateLShr(StPhi, ConstantInt::get(I64, 16), "s2"), "m1");
-  Value *Mask = BB.CreateTrunc(M1, I8, "mask");
+  Value *M0 =
+      BB.CreateXor(StPhi, BB.CreateLShr(StPhi, ConstantInt::get(I64, Spec.shiftA), "s1"), "m0");
+  Value *M1 =
+      BB.CreateXor(M0, BB.CreateLShr(StPhi, ConstantInt::get(I64, Spec.shiftB), "s2"), "m1");
+  Value *IdxMix = BB.CreateMul(IdxPhi, ConstantInt::get(I64, Spec.idxMul), "im");
+  Value *Mask = BB.CreateTrunc(BB.CreateAdd(M1, IdxMix, "m2"), I8, "mask");
 
   Value *SrcPtr = BB.CreateInBoundsGEP(I8, SrcArg, IdxPhi, "sp");
   Value *DstPtr = BB.CreateInBoundsGEP(I8, DstArg, IdxPhi, "dp");
   LoadInst *Cur = BB.CreateLoad(I8, SrcPtr, true, "cur");
   BB.CreateStore(BB.CreateXor(Cur, Mask, "dec"), DstPtr, true);
 
-  Value *StNext = BB.CreateXor(BB.CreateAdd(StPhi, StepArg, "st.add"),
-                               BB.CreateLShr(StPhi, ConstantInt::get(I64, 7), "st.shr"), "st.next");
+  Value *StNext = emitAdvanceStringCipher(BB, StPhi, StepArg, Spec);
   Value *IdxNext = BB.CreateAdd(IdxPhi, ConstantInt::get(I64, 1), "i.next");
   IdxPhi->addIncoming(IdxNext, LoopBody);
   StPhi->addIncoming(StNext, LoopBody);
@@ -294,11 +360,14 @@ static Function *createWipeHelper(Module &M, StringRef Suffix) {
 }
 
 StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg,
-                                        bool IgnoreFunctionOverrides, std::mt19937_64 &rng) {
+                                        bool IgnoreFunctionOverrides,
+                                        std::vector<RuntimeKeySlot> &KeySlots,
+                                        std::mt19937_64 &rng) {
   LLVMContext &Ctx = M.getContext();
   std::vector<StringTarget> StackTargets;
   std::vector<StringTarget> CtorTargets;
   std::string Suffix = toHex64(nextRand(rng));
+  StringCipherSpec Spec = makeCipherSpec(rng);
   unsigned RenamedIdx = 0;
 
   for (GlobalVariable &GV : M.globals()) {
@@ -393,9 +462,11 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg,
     std::vector<uint8_t> Enc(RawBytes.size());
     uint64_t State = Key0;
     for (size_t i = 0; i < RawBytes.size(); ++i) {
-      uint8_t Mask = static_cast<uint8_t>((State ^ (State >> 8) ^ (State >> 16)) & 0xFFu);
+      uint64_t RawMask = (State ^ (State >> Spec.shiftA) ^ (State >> Spec.shiftB)) +
+                         (static_cast<uint64_t>(i) * Spec.idxMul);
+      uint8_t Mask = static_cast<uint8_t>(RawMask & 0xFFu);
       Enc[i] = static_cast<uint8_t>(RawBytes[i]) ^ Mask;
-      State = (State + Step) ^ (State >> 7);
+      State = advanceStringCipher(State, Step, Spec);
     }
 
     bool UseStack = canUseStackDecryption(&GV, M, Cfg, IgnoreFunctionOverrides,
@@ -431,11 +502,13 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg,
   Type *I64 = Type::getInt64Ty(Ctx);
 
   uint64_t MasterKey = nextRand(rng) | 1ULL;
-  GlobalVariable *MasterGV = getOrCreateObfGlobal(M, I64, MasterKey, "kw.llvm.str.master");
+  GlobalVariable *MasterGV =
+      getOrCreateRuntimeKeyGlobal(M, I64, MasterKey, "kw.llvm.str.master", KeySlots, rng);
 
   if (!StackTargets.empty()) {
-    Function *StackDec = createCopyDecryptHelper(M, Suffix);
+    Function *StackDec = createCopyDecryptHelper(M, Suffix, Spec);
     Function *WipeFn = createWipeHelper(M, Suffix);
+    Result.decryptHelpers.push_back(StackDec);
 
     for (const StringTarget &T : StackTargets) {
       std::vector<CallInst *> CallSites;
@@ -485,7 +558,8 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg,
                                       ConstantInt::get(I8, 0), "kw.str.once." + Suffix);
     OnceGV->setAlignment(Align(1));
 
-    Function *DecHelper = createInPlaceDecryptHelper(M, Suffix);
+    Function *DecHelper = createInPlaceDecryptHelper(M, Suffix, Spec);
+    Result.decryptHelpers.push_back(DecHelper);
 
     FunctionType *InitFTy = FunctionType::get(VoidTy, false);
     Function *InitFn = Function::Create(InitFTy, GlobalValue::InternalLinkage,

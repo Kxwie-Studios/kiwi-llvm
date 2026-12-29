@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kiwi_llvm/ObfUtils.hpp"
 #include "kiwi_llvm/PassConfig.hpp"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Function.h"
@@ -15,7 +16,9 @@ namespace kiwi_llvm {
 unsigned runBasicBlockSplitting(llvm::Function &F, unsigned maxSplits, std::mt19937_64 &rng);
 
 StringEncryptResult runStringEncryption(llvm::Module &M, const PassConfig &Cfg,
-                                        bool IgnoreFunctionOverrides, std::mt19937_64 &rng);
+                                        bool IgnoreFunctionOverrides,
+                                        std::vector<RuntimeKeySlot> &KeySlots,
+                                        std::mt19937_64 &rng);
 
 unsigned runBogusControlFlow(llvm::Function &F, llvm::Module &M,
                              llvm::GlobalVariable *OpaqueSeedGV,

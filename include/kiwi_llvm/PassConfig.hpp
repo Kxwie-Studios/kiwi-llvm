@@ -79,6 +79,7 @@ struct PassConfig {
 struct StringEncryptResult {
   unsigned stackEncrypted = 0;
   unsigned ctorEncrypted = 0;
+  std::vector<llvm::Function *> decryptHelpers;
 
   unsigned total() const { return stackEncrypted + ctorEncrypted; }
 };

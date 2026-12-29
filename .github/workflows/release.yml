@@ -7,13 +7,26 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.1.0)'
+        description: 'Release tag (e.g. v1.2.0)'
         required: true
 
 permissions:
   contents: write
 
 jobs:
+  prepare-release:
+    name: Ensure GitHub Release exists
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create release shell once before parallel uploads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "kiwi-llvm $TAG" --generate-notes
+          fi
+
   build-linux:
     name: Build Linux LLVM ${{ matrix.llvm }}
     runs-on: ubuntu-24.04
@@ -45,6 +58,7 @@ jobs:
             -DLLVM_DIR=/usr/lib/llvm-${{ matrix.llvm }}/lib/cmake/llvm
           cmake --build build -j
           bash tests/run_tests.sh build/libKiwiLlvmPass.so clang-${{ matrix.llvm }} clang++-${{ matrix.llvm }} opt-${{ matrix.llvm }}
+          bash scripts/benchmark.sh build/libKiwiLlvmPass.so clang-${{ matrix.llvm }} | tee "bench-linux-llvm${{ matrix.llvm }}.txt"
           mkdir -p dist
           cp build/libKiwiLlvmPass.so "dist/libKiwiLlvmPass-linux-x86_64-llvm${{ matrix.llvm }}.so"
           (cd dist && sha256sum "libKiwiLlvmPass-linux-x86_64-llvm${{ matrix.llvm }}.so" > "libKiwiLlvmPass-linux-x86_64-llvm${{ matrix.llvm }}.so.sha256")
@@ -55,7 +69,7 @@ jobs:
           path: dist/*
 
   publish-linux:
-    needs: [build-linux]
+    needs: [prepare-release, build-linux]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -64,17 +78,15 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Publish Linux release assets
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: "kiwi-llvm ${{ inputs.tag || github.ref_name }}"
-          generate_release_notes: true
-          files: artifacts/*
+      - name: Upload Linux release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: gh release upload "$TAG" artifacts/* --clobber
 
   build-macos:
     name: Build macOS ARM64 LLVM
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -104,7 +116,7 @@ jobs:
           path: dist/*
 
   publish-macos:
-    needs: [build-macos]
+    needs: [prepare-release, build-macos]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -112,9 +124,8 @@ jobs:
           name: macos-arm64
           path: artifacts
 
-      - name: Attach macOS release assets
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: "kiwi-llvm ${{ inputs.tag || github.ref_name }}"
-          files: artifacts/*
+      - name: Upload macOS release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: gh release upload "$TAG" artifacts/* --clobber

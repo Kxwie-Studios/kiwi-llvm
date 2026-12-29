@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.0
+
+- Replaced static plaintext `.data` key globals with a priority-100 atomic `llvm.global_ctors` key-schedule constructor (`__kiwi_key_init_*`) that derives all internal keys (`opaque.seed`, `opaque.salt`, `ibr.key`, `icall.key`, `const.share`, `str.master`) at runtime from 3-share rotate/affine formulas behind opaque inline-asm barriers.
+- Randomized string stream-cipher topologies, shift triples, odd multipliers, index mixing, and round counts per module, and routed generated `__kiwi_str_stack_dec_*` / `__kiwi_str_dec_*` helpers through downstream obfuscation passes (`split`, `bcf`, `cff`, `cmp`, `const`, `mba`).
+- Added 64/128-bit fixed SIMD integer vector barriers (`=x,0` on x86_64 SSE2 and `=w,0` on AArch64 NEON) so LLVM InstCombine cannot simplify polynomial MBA identities on SIMD vectors.
+- Guarded automatic pipeline execution with a `kiwi.llvm.done` module metadata sentinel to prevent double-obfuscation across LTO PreLink/PostLink phases on LLVM 18/19 and 20+, and added Full LTO (`-flto`) and ThinLTO (`-flto=thin`) plus matching-LLVM Rust smoke tests to `tests/run_tests.sh`.
+- Extended `scripts/benchmark.sh` with a monotonic-clock compute kernel (`tests/bench_kernel.c`) reporting runtime latency (`ns/op` and slowdown) alongside binary size and IR growth.
+- Serialized GitHub Release creation in `.github/workflows/release.yml` (`prepare-release` before parallel `publish-linux` and `publish-macos` `--clobber` uploads) and aligned macOS release runner to `macos-14`.
+
 ## v1.1.0
 
 - Added provenance-safe GEP struct/array offset blinding (`gep` / `kiwi-gep`) and affine/shifted comparison obfuscation (`cmp` / `kiwi-cmp`), bringing the pipeline to 10 passes.

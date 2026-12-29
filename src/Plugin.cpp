@@ -17,7 +17,7 @@
 #include <vector>
 
 #ifndef KIWI_LLVM_VERSION
-#define KIWI_LLVM_VERSION "v1.1.0"
+#define KIWI_LLVM_VERSION "v1.2.0"
 #endif
 
 using namespace llvm;
@@ -35,12 +35,18 @@ static void countIrSize(const Function &F, unsigned &Blocks, unsigned &Insts) {
 struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
   std::optional<PassMask> OverrideMask;
   bool AtO0 = false;
+  bool ExplicitNamed = false;
 
   KiwiLlvmModulePass() = default;
   explicit KiwiLlvmModulePass(bool IsO0) : AtO0(IsO0) {}
-  explicit KiwiLlvmModulePass(PassMask Mask) : OverrideMask(Mask) {}
+  KiwiLlvmModulePass(bool IsO0, bool IsExplicit) : AtO0(IsO0), ExplicitNamed(IsExplicit) {}
+  explicit KiwiLlvmModulePass(PassMask Mask) : OverrideMask(Mask), ExplicitNamed(true) {}
 
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    if (!ExplicitNamed && !OverrideMask.has_value() && M.getNamedMetadata("kiwi.llvm.done")) {
+      return PreservedAnalyses::all();
+    }
+
     PassConfig Cfg = PassConfig::fromEnvironment(M, AtO0);
     if (OverrideMask.has_value()) {
       Cfg.passes = *OverrideMask;
@@ -58,6 +64,8 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
     }
 
     bool Modified = false;
+    std::vector<RuntimeKeySlot> KeySlots;
+    StringEncryptResult StrRes{};
 
     bool AnyStrEnabled = Cfg.passes.str;
     if (!OverrideMask.has_value() && !AnyStrEnabled) {
@@ -70,8 +78,7 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
     }
 
     if (AnyStrEnabled) {
-      StringEncryptResult StrRes =
-          runStringEncryption(M, Cfg, OverrideMask.has_value(), modRng);
+      StrRes = runStringEncryption(M, Cfg, OverrideMask.has_value(), KeySlots, modRng);
       Stats.stringsStack += StrRes.stackEncrypted;
       Stats.stringsCtor += StrRes.ctorEncrypted;
       if (StrRes.total() > 0) Modified = true;
@@ -92,11 +99,16 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
 
     auto ensureGlobals = [&]() {
       if (!OpaqueSeedGV) {
-        OpaqueSeedGV = getOrCreateObfGlobal(M, I64, opaqueSeedInit, "kw.llvm.opaque.seed");
-        OpaqueSaltGV = getOrCreateObfGlobal(M, I64, opaqueSaltInit, "kw.llvm.opaque.salt");
-        IbrKeyGV = getOrCreateObfGlobal(M, I64, ibrKeyInit, "kw.llvm.ibr.key");
-        IcallKeyGV = getOrCreateObfGlobal(M, I64, icallKeyInit, "kw.llvm.icall.key");
-        ConstShareGV = getOrCreateObfGlobal(M, I64, constShareInit, "kw.llvm.const.share");
+        OpaqueSeedGV = getOrCreateRuntimeKeyGlobal(M, I64, opaqueSeedInit, "kw.llvm.opaque.seed",
+                                                   KeySlots, modRng);
+        OpaqueSaltGV = getOrCreateRuntimeKeyGlobal(M, I64, opaqueSaltInit, "kw.llvm.opaque.salt",
+                                                   KeySlots, modRng);
+        IbrKeyGV = getOrCreateRuntimeKeyGlobal(M, I64, ibrKeyInit, "kw.llvm.ibr.key", KeySlots,
+                                               modRng);
+        IcallKeyGV = getOrCreateRuntimeKeyGlobal(M, I64, icallKeyInit, "kw.llvm.icall.key",
+                                                 KeySlots, modRng);
+        ConstShareGV = getOrCreateRuntimeKeyGlobal(M, I64, constShareInit, "kw.llvm.const.share",
+                                                   KeySlots, modRng);
       }
     };
 
@@ -122,6 +134,29 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
       Eligible.push_back({&F, Active, false});
       if (Active.icall) {
         IndirectCallTargets.push_back(&F);
+      }
+    }
+
+    if (!OverrideMask.has_value() && !StrRes.decryptHelpers.empty()) {
+      PassMask HelperMask = Cfg.passes;
+      HelperMask.str = false;
+      HelperMask.icall = false;
+      HelperMask.ibr = false;
+      HelperMask.gep = false;
+      if (HelperMask.anyFunctionPass()) {
+        ensureGlobals();
+        for (Function *HF : StrRes.decryptHelpers) {
+          countIrSize(*HF, Stats.blocksBefore, Stats.instsBefore);
+          Eligible.push_back({HF, HelperMask, false});
+        }
+      } else {
+        for (Function *HF : StrRes.decryptHelpers) {
+          HF->addFnAttr("kiwi.obfuscated");
+        }
+      }
+    } else {
+      for (Function *HF : StrRes.decryptHelpers) {
+        HF->addFnAttr("kiwi.obfuscated");
       }
     }
 
@@ -220,6 +255,15 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
       }
     }
 
+    if (!KeySlots.empty()) {
+      emitRuntimeKeyInit(M, KeySlots, modRng);
+      Modified = true;
+    }
+
+    if (Modified && !ExplicitNamed && !OverrideMask.has_value()) {
+      M.getOrInsertNamedMetadata("kiwi.llvm.done");
+    }
+
     if (Cfg.printStats) {
       Stats.print(moduleBasename(M));
     }
@@ -233,7 +277,7 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
 
 static bool registerNamedPass(StringRef Name, ModulePassManager &MPM) {
   if (Name == "kiwi-obf") {
-    MPM.addPass(KiwiLlvmModulePass());
+    MPM.addPass(KiwiLlvmModulePass(false, true));
     return true;
   }
   if (Name == "kiwi-split") {
