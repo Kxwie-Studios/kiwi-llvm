@@ -68,8 +68,11 @@ struct RuntimeKeyPool {
   llvm::GlobalVariable *PoolGV = nullptr;
   llvm::GlobalVariable *OnceGV = nullptr;
   llvm::GlobalVariable *SeedTableGV = nullptr;
+  llvm::GlobalVariable *SBoxS0GV = nullptr;
+  llvm::GlobalVariable *SBoxS1GV = nullptr;
   llvm::Function *InitFn = nullptr;
   std::array<uint64_t, kNumSlots> Values{};
+  std::array<uint8_t, 256> SBoxVals{};
   bool Used = false;
 };
 
@@ -77,6 +80,14 @@ void ensureRuntimeKeyPool(llvm::Module &M, RuntimeKeyPool &Pool, std::mt19937_64
 
 llvm::Value *loadKeyPoolSlot(llvm::IRBuilder<> &B, llvm::Module &M, RuntimeKeyPool &Pool,
                              unsigned SlotIdx, const llvm::Twine &Name = "kw.kp");
+
+llvm::Value *emitSBoxArxStep64(llvm::IRBuilder<> &B, llvm::Module &M, llvm::Value *State64,
+                               llvm::Value *Salt64, RuntimeKeyPool &Pool, uint64_t Mul,
+                               unsigned Rot, const llvm::Twine &Name = "kw.sb");
+
+llvm::Value *emitArgEntangledSeed64(llvm::IRBuilder<> &B, llvm::Module &M, llvm::Function &F,
+                                    RuntimeKeyPool &Pool, bool AllowPoolKeys,
+                                    std::mt19937_64 &rng, const llvm::Twine &Name = "kw.aseed");
 
 void collectKeyPoolReaderFunctions(const RuntimeKeyPool &Pool,
                                    llvm::SmallPtrSetImpl<llvm::Function *> &Out);

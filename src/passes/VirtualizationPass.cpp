@@ -1378,6 +1378,9 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
   const uint64_t RegKeyMul = nextRand(rng) | 1ULL;
   const uint64_t RegKeyAdd = nextRand(rng) | 1ULL;
   const uint64_t RegPcMix = nextRand(rng) | 1ULL;
+  const uint64_t EncMulMix = nextRand(rng) | 1ULL;
+  const uint64_t SAccMul = nextRand(rng) | 1ULL;
+  const unsigned SAccRot = 7u + static_cast<unsigned>(nextRand(rng) % 45u);
 
   ArrayType *VRegKeyArrTy = ArrayType::get(I64, Unit.NumVRegs);
 
@@ -1387,12 +1390,43 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
   AllocaInst *VRegKeys = EB.CreateAlloca(VRegKeyArrTy, nullptr, "kw.vm.rkeys");
   VRegKeys->setAlignment(Align(16));
   AllocaInst *LastMaskVar = EB.CreateAlloca(I64, nullptr, "kw.vm.lmask");
+  AllocaInst *VmStateAcc = EB.CreateAlloca(I64, nullptr, "kw.vm.sacc");
   Value *CodeKey = loadKeyPoolSlot(EB, M, Pool, CK.poolSlot, "vm.ck");
   Value *ImmKey = loadKeyPoolSlot(EB, M, Pool, ImmPoolSlot, "vm.ik");
-  Value *InitSeed = EB.CreateAdd(EB.CreateXor(CodeKey, ImmKey, "vm.rk.x"),
-                                 ConstantInt::get(I64, RegInitSalt), "vm.rk.seed");
+
+  Value *ArgSeed = EB.CreateAdd(EB.CreateXor(CodeKey, ImmKey, "vm.rk.x"),
+                                ConstantInt::get(I64, RegInitSalt), "vm.rk.seed0");
+  for (auto [ArgIdx, Slot] : Unit.IntArgSlots) {
+    (void)ArgIdx;
+    Value *APtr = EB.CreateInBoundsGEP(I64, VRegsArg, ConstantInt::get(I64, Slot), "vm.ap");
+    Value *AVal = EB.CreateLoad(I64, APtr, "vm.av");
+    ArgSeed = EB.CreateAdd(
+        EB.CreateMul(EB.CreateXor(ArgSeed, AVal, "vm.ax"),
+                     ConstantInt::get(I64, nextRand(rng) | 1ULL), "vm.am"),
+        ConstantInt::get(I64, nextRand(rng) | 1ULL), "vm.aa");
+  }
+  for (unsigned r = 0; r < 4; ++r) {
+    ArgSeed = emitSBoxArxStep64(EB, M, ArgSeed, ConstantInt::get(I64, nextRand(rng) | 1ULL), Pool,
+                                nextRand(rng) | 1ULL,
+                                7u + static_cast<unsigned>(nextRand(rng) % 45u),
+                                "vm.as" + std::to_string(r));
+  }
+
+  Value *EncMul = EB.CreateOr(
+      EB.CreateXor(EB.CreateMul(ArgSeed, ConstantInt::get(I64, EncMulMix), "vm.emm"), CodeKey,
+                   "vm.emx"),
+      ConstantInt::get(I64, 1), "vm.emul");
+  Value *EncInv = ConstantInt::get(I64, 1);
+  for (unsigned step = 0; step < 6; ++step) {
+    Value *Term = EB.CreateSub(ConstantInt::get(I64, 2), EB.CreateMul(EncMul, EncInv, "vm.im"),
+                               "vm.is");
+    EncInv = EB.CreateMul(EncInv, Term, "vm.inv");
+  }
+  EncInv = insertOpaqueBarrier(EB, M, EncInv, "vm.einv");
+
   EB.CreateStore(ConstantInt::get(I32, 1), PcVar);
-  EB.CreateStore(InitSeed, LastMaskVar);
+  EB.CreateStore(ArgSeed, LastMaskVar);
+  EB.CreateStore(ArgSeed, VmStateAcc, true);
   EB.CreateBr(RInitHdr);
 
   {
@@ -1405,7 +1439,7 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
     IRBuilder<> RB(RInitBody);
     Value *Rk = RB.CreateAdd(
         RB.CreateMul(
-            RB.CreateAdd(InitSeed, RB.CreateMul(Idx, ConstantInt::get(I64, RegInitStep), "rk.s"),
+            RB.CreateAdd(ArgSeed, RB.CreateMul(Idx, ConstantInt::get(I64, RegInitStep), "rk.s"),
                          "rk.b"),
             ConstantInt::get(I64, RegKeyMul), "rk.m"),
         ConstantInt::get(I64, RegKeyAdd), "rk.v");
@@ -1414,7 +1448,7 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
     RB.CreateStore(Rk, KPtr);
     Value *RPtr = RB.CreateInBoundsGEP(I64, VRegsArg, Idx, "rk.rp");
     Value *RawV = RB.CreateLoad(I64, RPtr, "rk.rv");
-    RB.CreateStore(RB.CreateXor(RawV, Rk, "rk.ev"), RPtr);
+    RB.CreateStore(RB.CreateAdd(RB.CreateMul(RawV, EncMul, "rk.em"), Rk, "rk.ev"), RPtr);
     Idx->addIncoming(RB.CreateAdd(Idx, ConstantInt::get(I64, 1)), RInitBody);
     RB.CreateBr(RInitHdr);
   }
@@ -1448,29 +1482,38 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
     return B.CreateOr(Lo, Hi, "u16");
   };
 
+  auto stepStateAcc = [&](IRBuilder<> &B, Value *Salt64) -> Value * {
+    Value *OldS = B.CreateLoad(I64, VmStateAcc, true, "sa.old");
+    Value *Pc64 = B.CreateZExt(B.CreateLoad(I32, PcVar, "sa.pc"), I64, "sa.pc64");
+    Value *MixSalt = B.CreateXor(Salt64, B.CreateMul(Pc64, ConstantInt::get(I64, RegPcMix), "sa.pm"),
+                                 "sa.ms");
+    Value *NewS = emitSBoxArxStep64(B, M, OldS, MixSalt, Pool, SAccMul, SAccRot, "sa.nx");
+    B.CreateStore(NewS, VmStateAcc, true);
+    B.CreateStore(NewS, LastMaskVar);
+    return NewS;
+  };
+
   auto loadVReg = [&](IRBuilder<> &B, Value *Idx8) -> Value * {
     Value *Idx64 = B.CreateZExt(Idx8, I64, "ri");
     Value *Ptr = B.CreateInBoundsGEP(I64, VRegsArg, Idx64, "rp");
     Value *KPtr =
         B.CreateInBoundsGEP(VRegKeyArrTy, VRegKeys, {ConstantInt::get(I64, 0), Idx64}, "rkp");
     Value *EncV = B.CreateLoad(I64, Ptr, "rev");
-    Value *KeyV = B.CreateLoad(I64, KPtr, "rkv");
-    return B.CreateXor(EncV, KeyV, "rv");
+    Value *BiasV = B.CreateLoad(I64, KPtr, "rkv");
+    return B.CreateMul(B.CreateSub(EncV, BiasV, "rd"), EncInv, "rv");
   };
   auto storeVReg = [&](IRBuilder<> &B, Value *Idx8, Value *Val64) {
     Value *Idx64 = B.CreateZExt(Idx8, I64, "wi");
     Value *Ptr = B.CreateInBoundsGEP(I64, VRegsArg, Idx64, "wp");
     Value *KPtr =
         B.CreateInBoundsGEP(VRegKeyArrTy, VRegKeys, {ConstantInt::get(I64, 0), Idx64}, "wkp");
-    Value *OldK = B.CreateLoad(I64, KPtr, "wok");
-    Value *PcNow = B.CreateZExt(B.CreateLoad(I32, PcVar, "wpc"), I64, "wpc64");
-    Value *NewK = B.CreateXor(
-        B.CreateAdd(B.CreateMul(OldK, ConstantInt::get(I64, RegKeyMul), "wkm"),
-                    ConstantInt::get(I64, RegKeyAdd), "wka"),
-        B.CreateMul(PcNow, ConstantInt::get(I64, RegPcMix), "wkpc"), "wnk");
-    B.CreateStore(NewK, KPtr);
-    B.CreateStore(NewK, LastMaskVar);
-    B.CreateStore(B.CreateXor(Val64, NewK, "wev"), Ptr);
+    Value *NewS = stepStateAcc(
+        B, B.CreateAdd(B.CreateMul(Idx64, ConstantInt::get(I64, RegInitStep), "wsi"),
+                       ConstantInt::get(I64, RegKeyAdd), "wsa"));
+    Value *NewB = B.CreateAdd(B.CreateMul(NewS, ConstantInt::get(I64, RegKeyMul), "wkm"),
+                              ConstantInt::get(I64, RegKeyAdd), "wnk");
+    B.CreateStore(NewB, KPtr);
+    B.CreateStore(B.CreateAdd(B.CreateMul(Val64, EncMul, "wem"), NewB, "wev"), Ptr);
   };
   auto loadVPtr = [&](IRBuilder<> &B, Value *Idx8) -> Value * {
     Value *Idx64 = B.CreateZExt(Idx8, I64, "pi");
@@ -1543,6 +1586,50 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
     Value *PickB = B.CreateICmpNE(B.CreateAnd(Sh, ConstantInt::get(I32, 1), "hd.b"),
                                   ConstantInt::get(I32, 0), "hd.s");
     B.CreateCondBr(PickB, DispBBs[HubB], DispBBs[HubA]);
+  };
+
+  auto buildHomomorphicBinOp = [&](BasicBlock *BB, size_t HIdx, uint64_t OpSalt,
+                                   auto &&HomComputeFn) {
+    IRBuilder<> B(BB);
+    Value *Dst = emitFetchU8(B);
+    Value *RA = emitFetchU8(B);
+    Value *RB = emitFetchU8(B);
+    Value *Wc = emitFetchU8(B);
+    Value *RA64 = B.CreateZExt(RA, I64, "ha.i");
+    Value *RB64 = B.CreateZExt(RB, I64, "hb.i");
+    Value *EA = B.CreateLoad(I64, B.CreateInBoundsGEP(I64, VRegsArg, RA64), "ha.e");
+    Value *BA = B.CreateLoad(
+        I64, B.CreateInBoundsGEP(VRegKeyArrTy, VRegKeys, {ConstantInt::get(I64, 0), RA64}),
+        "ha.b");
+    Value *EB = B.CreateLoad(I64, B.CreateInBoundsGEP(I64, VRegsArg, RB64), "hb.e");
+    Value *BBias = B.CreateLoad(
+        I64, B.CreateInBoundsGEP(VRegKeyArrTy, VRegKeys, {ConstantInt::get(I64, 0), RB64}),
+        "hb.b");
+    Value *NewS = stepStateAcc(B, ConstantInt::get(I64, OpSalt));
+    Value *NewB = B.CreateAdd(B.CreateMul(NewS, ConstantInt::get(I64, RegKeyMul), "hn.m"),
+                              ConstantInt::get(I64, RegKeyAdd), "hn.b");
+    Value *EncRes = HomComputeFn(B, EA, BA, EB, BBias, NewB);
+
+    BasicBlock *Fast64BB = BasicBlock::Create(Ctx, "vm.h64." + std::to_string(HIdx), VmFn);
+    BasicBlock *NarrowBB = BasicBlock::Create(Ctx, "vm.hnw." + std::to_string(HIdx), VmFn);
+    B.CreateCondBr(B.CreateICmpEQ(Wc, ConstantInt::get(I8, 4), "h.is64"), Fast64BB, NarrowBB);
+
+    IRBuilder<> FB(Fast64BB);
+    Value *DstF = FB.CreateZExt(Dst, I64, "hf.d");
+    FB.CreateStore(NewB,
+                   FB.CreateInBoundsGEP(VRegKeyArrTy, VRegKeys, {ConstantInt::get(I64, 0), DstF}));
+    FB.CreateStore(EncRes, FB.CreateInBoundsGEP(I64, VRegsArg, DstF));
+    emitNextDisp(FB, HIdx);
+
+    IRBuilder<> NB(NarrowBB);
+    Value *PlainR = NB.CreateMul(NB.CreateSub(EncRes, NewB, "hn.d"), EncInv, "hn.p");
+    Value *MaskedR = NB.CreateAnd(PlainR, emitVmWidthMask(NB, Wc), "hn.m");
+    Value *ReEnc = NB.CreateAdd(NB.CreateMul(MaskedR, EncMul, "hn.rm"), NewB, "hn.re");
+    Value *DstN = NB.CreateZExt(Dst, I64, "hn.ds");
+    NB.CreateStore(NewB,
+                   NB.CreateInBoundsGEP(VRegKeyArrTy, VRegKeys, {ConstantInt::get(I64, 0), DstN}));
+    NB.CreateStore(ReEnc, NB.CreateInBoundsGEP(I64, VRegsArg, DstN));
+    emitNextDisp(NB, HIdx);
   };
 
   auto buildBinOpInto = [&](BasicBlock *BB, size_t HIdx, auto &&ComputeFn) {
@@ -1639,72 +1726,112 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
       break;
     }
     case VM_ADD: {
+      uint64_t OpSalt = nextRand(rng) | 1ULL;
       if (Var == 0) {
-        buildBinOpInto(HBB, h, [](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          return B.CreateAdd(A, C);
-        });
+        buildHomomorphicBinOp(
+            HBB, h, OpSalt,
+            [](IRBuilder<> &B, Value *EA, Value *BA, Value *EB, Value *BBias, Value *NewB) {
+              Value *SumE = B.CreateAdd(EA, EB, "ha0.s");
+              Value *Adj = B.CreateSub(B.CreateSub(NewB, BA, "ha0.b1"), BBias, "ha0.b2");
+              return B.CreateAdd(SumE, Adj, "ha0.r");
+            });
       } else if (Var == 1) {
-        buildBinOpInto(HBB, h, [&](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          Value *X = insertOpaqueBarrier(B, M, B.CreateXor(A, C, "a1x"), "a1b");
-          Value *Carry = B.CreateShl(B.CreateAnd(A, C, "a1a"), ConstantInt::get(I64, 1), "a1s");
-          return B.CreateAdd(X, Carry, "a1r");
-        });
+        buildHomomorphicBinOp(
+            HBB, h, OpSalt,
+            [&](IRBuilder<> &B, Value *EA, Value *BA, Value *EB, Value *BBias, Value *NewB) {
+              Value *TA = insertOpaqueBarrier(B, M, B.CreateSub(EA, BA, "ha1.a"), "ha1.ba");
+              Value *TB = insertOpaqueBarrier(B, M, B.CreateSub(EB, BBias, "ha1.b"), "ha1.bb");
+              return B.CreateAdd(B.CreateAdd(TA, TB, "ha1.s"), NewB, "ha1.r");
+            });
       } else {
-        buildBinOpInto(HBB, h, [&](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          Value *O = insertOpaqueBarrier(B, M, B.CreateOr(A, C, "a2o"), "a2b");
-          return B.CreateAdd(O, B.CreateAnd(A, C, "a2a"), "a2r");
-        });
+        buildHomomorphicBinOp(
+            HBB, h, OpSalt,
+            [&](IRBuilder<> &B, Value *EA, Value *BA, Value *EB, Value *BBias, Value *NewB) {
+              Value *L = insertOpaqueBarrier(
+                  B, M, B.CreateAdd(EA, B.CreateSub(NewB, BA, "ha2.nb"), "ha2.l"), "ha2.lb");
+              Value *R = B.CreateSub(EB, BBias, "ha2.r");
+              return B.CreateAdd(L, R, "ha2.out");
+            });
       }
       break;
     }
     case VM_SUB: {
+      uint64_t OpSalt = nextRand(rng) | 1ULL;
       if (Var == 0) {
-        buildBinOpInto(HBB, h, [](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          return B.CreateSub(A, C);
-        });
+        buildHomomorphicBinOp(
+            HBB, h, OpSalt,
+            [](IRBuilder<> &B, Value *EA, Value *BA, Value *EB, Value *BBias, Value *NewB) {
+              Value *DiffE = B.CreateSub(EA, EB, "hs0.d");
+              Value *Adj = B.CreateAdd(B.CreateSub(NewB, BA, "hs0.b1"), BBias, "hs0.b2");
+              return B.CreateAdd(DiffE, Adj, "hs0.r");
+            });
       } else if (Var == 1) {
-        buildBinOpInto(HBB, h, [&](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          Value *X = insertOpaqueBarrier(B, M, B.CreateXor(A, C, "s1x"), "s1b");
-          Value *Bor =
-              B.CreateShl(B.CreateAnd(B.CreateNot(A, "s1n"), C, "s1a"), ConstantInt::get(I64, 1),
-                          "s1s");
-          return B.CreateSub(X, Bor, "s1r");
-        });
+        buildHomomorphicBinOp(
+            HBB, h, OpSalt,
+            [&](IRBuilder<> &B, Value *EA, Value *BA, Value *EB, Value *BBias, Value *NewB) {
+              Value *TA = insertOpaqueBarrier(B, M, B.CreateSub(EA, BA, "hs1.a"), "hs1.ba");
+              Value *TB = insertOpaqueBarrier(B, M, B.CreateSub(EB, BBias, "hs1.b"), "hs1.bb");
+              return B.CreateAdd(B.CreateSub(TA, TB, "hs1.d"), NewB, "hs1.r");
+            });
       } else {
-        buildBinOpInto(HBB, h, [&](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          Value *NC = insertOpaqueBarrier(B, M, B.CreateNot(C, "s2n"), "s2b");
-          return B.CreateAdd(B.CreateAdd(A, NC, "s2a"), ConstantInt::get(I64, 1), "s2r");
-        });
+        buildHomomorphicBinOp(
+            HBB, h, OpSalt,
+            [&](IRBuilder<> &B, Value *EA, Value *BA, Value *EB, Value *BBias, Value *NewB) {
+              Value *L = insertOpaqueBarrier(
+                  B, M, B.CreateAdd(EA, B.CreateSub(NewB, BA, "hs2.nb"), "hs2.l"), "hs2.lb");
+              Value *R = B.CreateSub(EB, BBias, "hs2.r");
+              return B.CreateSub(L, R, "hs2.out");
+            });
       }
       break;
     }
     case VM_MUL: {
+      uint64_t OpSalt = nextRand(rng) | 1ULL;
       if (Var == 0) {
-        buildBinOpInto(HBB, h, [](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          return B.CreateMul(A, C);
-        });
+        buildHomomorphicBinOp(
+            HBB, h, OpSalt,
+            [&](IRBuilder<> &B, Value *EA, Value *BA, Value *EB, Value *BBias, Value *NewB) {
+              Value *TA = insertOpaqueBarrier(B, M, B.CreateSub(EA, BA, "hm0.a"), "hm0.ba");
+              Value *TB = insertOpaqueBarrier(B, M, B.CreateSub(EB, BBias, "hm0.b"), "hm0.bb");
+              return B.CreateAdd(B.CreateMul(B.CreateMul(TA, TB, "hm0.p"), EncInv, "hm0.i"), NewB,
+                                 "hm0.r");
+            });
       } else if (Var == 1) {
         uint64_t K1 = nextRand(rng) | 1ULL;
-        buildBinOpInto(HBB, h, [&, K1](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          Value *AB =
-              insertOpaqueBarrier(B, M, B.CreateAdd(A, ConstantInt::get(I64, K1), "m1a"), "m1b");
-          return B.CreateSub(B.CreateMul(AB, C, "m1p"),
-                             B.CreateMul(ConstantInt::get(I64, K1), C, "m1c"), "m1r");
-        });
+        buildHomomorphicBinOp(
+            HBB, h, OpSalt,
+            [&, K1](IRBuilder<> &B, Value *EA, Value *BA, Value *EB, Value *BBias, Value *NewB) {
+              Value *TA = B.CreateSub(EA, BA, "hm1.a");
+              Value *TB = B.CreateSub(EB, BBias, "hm1.b");
+              Value *TAB = insertOpaqueBarrier(
+                  B, M, B.CreateAdd(TA, ConstantInt::get(I64, K1), "hm1.k"), "hm1.kb");
+              Value *Prod = B.CreateSub(B.CreateMul(TAB, TB, "hm1.p"),
+                                        B.CreateMul(ConstantInt::get(I64, K1), TB, "hm1.c"),
+                                        "hm1.q");
+              return B.CreateAdd(B.CreateMul(Prod, EncInv, "hm1.i"), NewB, "hm1.r");
+            });
       } else {
         uint64_t K1 = nextRand(rng) | 1ULL;
         uint64_t K2 = nextRand(rng) | 1ULL;
         uint64_t K12 = K1 * K2;
-        buildBinOpInto(HBB, h, [&, K1, K2, K12](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          Value *AB =
-              insertOpaqueBarrier(B, M, B.CreateAdd(A, ConstantInt::get(I64, K1), "m2a"), "m2ba");
-          Value *CB =
-              insertOpaqueBarrier(B, M, B.CreateAdd(C, ConstantInt::get(I64, K2), "m2c"), "m2bc");
-          Value *P = B.CreateMul(AB, CB, "m2p");
-          Value *S1 = B.CreateSub(P, B.CreateMul(ConstantInt::get(I64, K1), C, "m2k1"), "m2s1");
-          Value *S2 = B.CreateSub(S1, B.CreateMul(ConstantInt::get(I64, K2), A, "m2k2"), "m2s2");
-          return B.CreateSub(S2, ConstantInt::get(I64, K12), "m2r");
-        });
+        buildHomomorphicBinOp(
+            HBB, h, OpSalt,
+            [&, K1, K2, K12](IRBuilder<> &B, Value *EA, Value *BA, Value *EB, Value *BBias,
+                             Value *NewB) {
+              Value *TA = B.CreateSub(EA, BA, "hm2.a");
+              Value *TB = B.CreateSub(EB, BBias, "hm2.b");
+              Value *TAB = insertOpaqueBarrier(
+                  B, M, B.CreateAdd(TA, ConstantInt::get(I64, K1), "hm2.ka"), "hm2.ba");
+              Value *TBB = insertOpaqueBarrier(
+                  B, M, B.CreateAdd(TB, ConstantInt::get(I64, K2), "hm2.kb"), "hm2.bb");
+              Value *P = B.CreateMul(TAB, TBB, "hm2.p");
+              Value *S1 =
+                  B.CreateSub(P, B.CreateMul(ConstantInt::get(I64, K1), TB, "hm2.c1"), "hm2.s1");
+              Value *S2 =
+                  B.CreateSub(S1, B.CreateMul(ConstantInt::get(I64, K2), TA, "hm2.c2"), "hm2.s2");
+              Value *Prod = B.CreateSub(S2, ConstantInt::get(I64, K12), "hm2.q");
+              return B.CreateAdd(B.CreateMul(Prod, EncInv, "hm2.i"), NewB, "hm2.r");
+            });
       }
       break;
     }

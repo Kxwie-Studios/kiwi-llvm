@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
-echo "=== kiwi-llvm v2.0.0 verification suite ==="
+echo "=== kiwi-llvm v2.1.0 verification suite ==="
 echo "plugin : $PLUGIN"
 echo "clang  : $($CLANG --version | head -n 1)"
 echo "opt    : $($OPT --version | head -n 1)"
@@ -41,9 +41,11 @@ assert_grep() {
 }
 
 assert_grep "kw.key.pool." "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.sbox.s0." "$TMPDIR/c_kiwi-obf.ll"
 assert_grep "kw.kdf.seeds." "$TMPDIR/c_kiwi-obf.ll"
 assert_grep "kw.lazy.init" "$TMPDIR/c_kiwi-obf.ll"
 assert_grep "kw.cff.dispatch" "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.cff.pacc" "$TMPDIR/c_kiwi-obf.ll"
 assert_grep "kw.cff.hub." "$TMPDIR/c_kiwi-obf.ll"
 assert_grep "kw.cff.decoy" "$TMPDIR/c_kiwi-obf.ll"
 assert_grep "indirectbr " "$TMPDIR/c_kiwi-obf.ll"
@@ -51,6 +53,7 @@ assert_grep "kw.icall.tbl." "$TMPDIR/c_kiwi-obf.ll"
 assert_grep "kw.gep.ptr" "$TMPDIR/c_kiwi-obf.ll"
 assert_grep "kw.cmp." "$TMPDIR/c_kiwi-obf.ll"
 assert_grep "kw.mba." "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.m3.mem" "$TMPDIR/c_kiwi-mba.ll"
 assert_grep "kw.data.a." "$TMPDIR/c_kiwi-data.ll"
 assert_grep "kw.data.b." "$TMPDIR/c_kiwi-data.ll"
 assert_grep "kw.dt.h" "$TMPDIR/c_kiwi-data.ll"
@@ -60,6 +63,7 @@ assert_grep "kw.vm.exec." "$TMPDIR/c_kiwi-vm.ll"
 assert_grep "kw.vm.code." "$TMPDIR/c_kiwi-vm.ll"
 assert_grep "kw.vm.disp.2" "$TMPDIR/c_kiwi-vm.ll"
 assert_grep "kw.vm.rkeys" "$TMPDIR/c_kiwi-vm.ll"
+assert_grep "kw.vm.sacc" "$TMPDIR/c_kiwi-vm.ll"
 if grep -qE "kw\.op\.(v2|fv2)" "$TMPDIR/c_kiwi-obf.ll" "$TMPDIR/c_kiwi-bcf.ll"; then
   echo "FAIL: legacy symmetric XOR opaque twin pattern detected in IR" >&2
   exit 1
@@ -188,11 +192,11 @@ KIWI_LLVM_SEED=202604 KIWI_LLVM_REPORT="$TMPDIR/multi.jsonl" "$OPT" -load-pass-p
 KIWI_LLVM_SEED=999999 KIWI_LLVM_REPORT="$TMPDIR/multi.jsonl" "$OPT" -load-pass-plugin="$PLUGIN" \
   -passes="verify,kiwi-obf,verify" -S "$TMPDIR/dir_a/unit.ll" -o "$TMPDIR/det_c.ll"
 
-grep -q '"indirect_calls":' "$TMPDIR/report.json"
-grep -q '"data_tables_obfuscated":' "$TMPDIR/report.json"
-grep -q '"functions_merged":' "$TMPDIR/report.json"
-grep -q '"antidecomp_applied":' "$TMPDIR/report.json"
-grep -q '"strings_per_load":' "$TMPDIR/report.json"
+assert_grep '"indirect_calls":' "$TMPDIR/report.json"
+assert_grep '"data_tables_obfuscated":' "$TMPDIR/report.json"
+assert_grep '"functions_merged":' "$TMPDIR/report.json"
+assert_grep '"antidecomp_applied":' "$TMPDIR/report.json"
+assert_grep '"strings_per_load":' "$TMPDIR/report.json"
 if [ "$(wc -l < "$TMPDIR/multi.jsonl" | tr -d ' ')" -ne 2 ]; then
   echo "FAIL: JSONL multi-TU report expected 2 lines" >&2
   exit 1
@@ -200,7 +204,11 @@ fi
 grep -v '^; ModuleID' "$TMPDIR/det_a.ll" > "$TMPDIR/det_a.norm.ll"
 grep -v '^; ModuleID' "$TMPDIR/det_b.ll" > "$TMPDIR/det_b.norm.ll"
 grep -v '^; ModuleID' "$TMPDIR/det_c.ll" > "$TMPDIR/det_c.norm.ll"
-cmp -s "$TMPDIR/det_a.norm.ll" "$TMPDIR/det_b.norm.ll"
+if ! cmp -s "$TMPDIR/det_a.norm.ll" "$TMPDIR/det_b.norm.ll"; then
+  echo "FAIL: same KIWI_LLVM_SEED across directories produced differing IR:" >&2
+  diff -u "$TMPDIR/det_a.norm.ll" "$TMPDIR/det_b.norm.ll" | grep -E '^(---|\+\+\+|@@|[+-]define |[+-]  |[+-][a-zA-Z0-9_.%]+:)' | grep -v '; preds =' | head -n 60 >&2
+  exit 1
+fi
 if cmp -s "$TMPDIR/det_a.norm.ll" "$TMPDIR/det_c.norm.ll"; then
   echo "FAIL: distinct KIWI_LLVM_SEED values produced identical IR" >&2
   exit 1
@@ -353,4 +361,4 @@ if command -v rustc >/dev/null 2>&1; then
   fi
 fi
 
-echo "=== ALL KIWI-LLVM v2.0.0 TESTS PASSED ==="
+echo "=== ALL KIWI-LLVM v2.1.0 TESTS PASSED ==="

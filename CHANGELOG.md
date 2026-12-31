@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.1.0
+
+- Added a per-module 2-share masked 256-byte Fisher-Yates S-box (`kw.sbox.s0.*`, `kw.sbox.s1.*`) and `emitSBoxArxStep64` / `emitArgEntangledSeed64` in `ObfUtils` so CFF (`kw.cff.pacc`) and VM (`kw.vm.sacc`) state accumulators seed from live function arguments across 4 nonlinear S-box-ARX rounds and step on every block transition or VM dispatch.
+- Upgraded `VirtualizationPass` (`kiwi-vm`) to stateful encoded-domain ALU execution (`ADD`, `SUB`, `XOR`, `AND`, `OR` aliases operating directly under per-step S-box-ARX register keys without materializing plaintext operands or results in registers).
+- Upgraded `MbaSubstitutionPass` (`kiwi-mba`) to bounce scalar 3-variable synthesized MBA intermediates through a function-entry volatile `[4 x i64]` stack scratchpad (`kw.m3.mem`) with dynamic masked slot indexing to break pure-SSA linear MBA simplifiers.
+- Fixed an ABA pointer-reuse nondeterminism bug in `MbaSubstitutionPass::encodePersistentChains` on macOS ARM64 LLVM 23 by separating chain discovery from instruction erasure, fixed `GepObfuscationPass` to skip S-box globals, named `emitSBoxArxStep64` GEP nodes, and migrated macOS CI and release runners from `macos-14` to `macos-15` (verified green on Linux LLVM 18, 19, 20 and macOS ARM64 Homebrew LLVM 23.1.7).
+
 ## v2.0.0
 
 - Replaced the 6 single runtime key globals and priority-100 `.init_array` bottleneck with a 16-slot key pool (`kw.key.pool.*`), a 32-word `.rodata` seed table, and a 24-round ARX KDF with per-module randomized round multipliers (zero textbook SplitMix64 or golden-ratio constants) inside an atomic 3-state `cmpxchg` initializer that runs through downstream obfuscation passes (`split`, `bcf`, `cff`, `cmp`, `mba`). Added `KIWI_LLVM_LAZY_INIT=1` (on by default) to trigger key derivation lazily on function entry instead of before `main`, with `KIWI_LLVM_LAZY_INIT=0` restoring `.init_array` startup initialization.

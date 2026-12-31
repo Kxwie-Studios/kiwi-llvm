@@ -100,7 +100,7 @@ static Value *emitBasisTerm(IRBuilder<> &B, unsigned BasisIdx, Value *X, Value *
 }
 
 static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode, Value *X, Value *Y,
-                                     Value *Z, std::mt19937_64 &rng) {
+                                     Value *Z, AllocaInst *MbaScratch, std::mt19937_64 &rng) {
   std::array<int, 8> Target{};
   for (int r = 0; r < 8; ++r) {
     int xv = (r >> 2) & 1;
@@ -253,6 +253,23 @@ static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode,
       }
     }
     if (i == BarrierIdx) {
+      if (MbaScratch && !Ty->isVectorTy() && Ty->isIntegerTy()) {
+        Type *I64 = Type::getInt64Ty(M.getContext());
+        ArrayType *ScratchTy = ArrayType::get(I64, 4);
+        Value *Z64 = (Z->getType() == I64) ? Z : B.CreateZExt(Z, I64, "kw.m3.z64");
+        uint64_t SlotSalt = nextRand(rng) | 1ULL;
+        uint64_t MemMask = nextRand(rng) | 1ULL;
+        Value *Slot = B.CreateAnd(B.CreateXor(Z64, ConstantInt::get(I64, SlotSalt), "kw.m3.sx"),
+                                  ConstantInt::get(I64, 3), "kw.m3.sl");
+        Value *MPtr =
+            B.CreateInBoundsGEP(ScratchTy, MbaScratch, {ConstantInt::get(I64, 0), Slot}, "kw.m3.mp");
+        Value *Acc64 = (Ty == I64) ? Acc : B.CreateZExt(Acc, I64, "kw.m3.a64");
+        Value *EncMem = B.CreateXor(Acc64, ConstantInt::get(I64, MemMask), "kw.m3.em");
+        B.CreateStore(EncMem, MPtr, true);
+        Value *RelMem = B.CreateLoad(I64, MPtr, true, "kw.m3.lm");
+        Value *Dec64 = B.CreateXor(RelMem, ConstantInt::get(I64, MemMask), "kw.m3.dm");
+        Acc = (Ty == I64) ? Dec64 : B.CreateTrunc(Dec64, Ty, "kw.m3.tr");
+      }
       Acc = insertOpaqueBarrier(B, M, Acc, "kw.m3.bar");
     }
   }
@@ -443,6 +460,15 @@ static Value *decodeArxBijection(IRBuilder<> &B, Value *Y, const ArxBijectionKey
 static unsigned encodePersistentChains(Function &F, Module &M, unsigned densityPct,
                                        const DominatorTree &DT, std::mt19937_64 &rng) {
   unsigned EncodedOps = 0;
+
+  struct PlannedChain {
+    SmallVector<BinaryOperator *, 6> Ops;
+    Type *Ty = nullptr;
+    unsigned Bits = 0;
+    bool IsAddSub = false;
+  };
+
+  std::vector<PlannedChain> Planned;
   SmallPtrSet<Instruction *, 32> Consumed;
 
   for (BasicBlock &BB : F) {
@@ -494,126 +520,133 @@ static unsigned encodePersistentChains(Function &F, Module &M, unsigned densityP
 
       if (Chain.size() < 2) continue;
       for (BinaryOperator *BO : Chain) Consumed.insert(BO);
+      Planned.push_back({std::move(Chain), Ty, Bits, IsAddSub});
+    }
+  }
 
-      uint64_t Mask = (Bits == 64) ? ~0ULL : ((1ULL << Bits) - 1ULL);
+  for (PlannedChain &PC : Planned) {
+    SmallVector<BinaryOperator *, 6> &Chain = PC.Ops;
+    Type *Ty = PC.Ty;
+    unsigned Bits = PC.Bits;
+    bool IsAddSub = PC.IsAddSub;
+    uint64_t Mask = (Bits == 64) ? ~0ULL : ((1ULL << Bits) - 1ULL);
 
-      if (IsAddSub) {
-        uint64_t AffA = (nextRand(rng) | 1ULL) & Mask;
-        uint64_t InvA = modInv64(AffA) & Mask;
-        uint64_t AffB = (nextRand(rng) | 1ULL) & Mask;
-        Constant *CA = ConstantInt::get(Ty, AffA);
-        Constant *CInvA = ConstantInt::get(Ty, InvA);
-        Constant *CB = ConstantInt::get(Ty, AffB);
+    if (IsAddSub) {
+      uint64_t AffA = (nextRand(rng) | 1ULL) & Mask;
+      uint64_t InvA = modInv64(AffA) & Mask;
+      uint64_t AffB = (nextRand(rng) | 1ULL) & Mask;
+      Constant *CA = ConstantInt::get(Ty, AffA);
+      Constant *CInvA = ConstantInt::get(Ty, InvA);
+      Constant *CB = ConstantInt::get(Ty, AffB);
 
-        bool UseQuadBoundary = (nextRand(rng) & 1ULL) == 0;
-        FullQuadKey QKey = makeFullQuadKey(Bits, rng);
-        ArxBijectionKey AKey = makeArxBijectionKey(Bits, rng);
-        uint64_t MaskSalt = (nextRand(rng) | 1ULL) & Mask;
+      bool UseQuadBoundary = (nextRand(rng) & 1ULL) == 0;
+      FullQuadKey QKey = makeFullQuadKey(Bits, rng);
+      ArxBijectionKey AKey = makeArxBijectionKey(Bits, rng);
+      uint64_t MaskSalt = (nextRand(rng) | 1ULL) & Mask;
 
-        auto encInput = [&](IRBuilder<> &B, Value *V) -> Value * {
-          Value *E = B.CreateAdd(B.CreateMul(V, CA, "kw.ch.am"), CB, "kw.ch.ae");
-          return insertOpaqueBarrier(B, M, E, "kw.ch.ab");
-        };
+      auto encInput = [&](IRBuilder<> &B, Value *V) -> Value * {
+        Value *E = B.CreateAdd(B.CreateMul(V, CA, "kw.ch.am"), CB, "kw.ch.ae");
+        return insertOpaqueBarrier(B, M, E, "kw.ch.ab");
+      };
 
-        Value *EncPrev = nullptr;
-        Value *EncodedMask = nullptr;
-        bool MaskSignPos = true;
+      Value *EncPrev = nullptr;
+      Value *EncodedMask = nullptr;
+      bool MaskSignPos = true;
 
-        for (size_t idx = 0; idx < Chain.size(); ++idx) {
-          BinaryOperator *BO = Chain[idx];
-          IRBuilder<> B(BO);
-          Value *L = BO->getOperand(0);
-          Value *R = BO->getOperand(1);
-          Value *EL = nullptr;
-          Value *ER = nullptr;
-          bool PrevOnRight = false;
+      for (size_t idx = 0; idx < Chain.size(); ++idx) {
+        BinaryOperator *BO = Chain[idx];
+        IRBuilder<> B(BO);
+        Value *L = BO->getOperand(0);
+        Value *R = BO->getOperand(1);
+        Value *EL = nullptr;
+        Value *ER = nullptr;
+        bool PrevOnRight = false;
 
-          if (idx == 0) {
-            Value *LiveMask = B.CreateXor(L, ConstantInt::get(Ty, MaskSalt), "kw.ch.lm");
-            EncodedMask = UseQuadBoundary ? encodeFullQuad(B, M, LiveMask, QKey)
-                                          : encodeArxBijection(B, M, LiveMask, AKey);
-            EL = B.CreateAdd(encInput(B, L), LiveMask, "kw.ch.elm");
+        if (idx == 0) {
+          Value *LiveMask = B.CreateXor(L, ConstantInt::get(Ty, MaskSalt), "kw.ch.lm");
+          EncodedMask = UseQuadBoundary ? encodeFullQuad(B, M, LiveMask, QKey)
+                                        : encodeArxBijection(B, M, LiveMask, AKey);
+          EL = B.CreateAdd(encInput(B, L), LiveMask, "kw.ch.elm");
+          ER = encInput(B, R);
+        } else {
+          BinaryOperator *PrevBO = Chain[idx - 1];
+          if (L == PrevBO) {
+            EL = EncPrev;
             ER = encInput(B, R);
           } else {
-            BinaryOperator *PrevBO = Chain[idx - 1];
-            if (L == PrevBO) {
-              EL = EncPrev;
-              ER = encInput(B, R);
-            } else {
-              EL = encInput(B, L);
-              ER = EncPrev;
-              PrevOnRight = true;
-            }
-          }
-
-          if (BO->getOpcode() == Instruction::Add) {
-            EncPrev = B.CreateSub(B.CreateAdd(EL, ER, "kw.ch.s"), CB, "kw.ch.ea");
-          } else {
-            EncPrev = B.CreateAdd(B.CreateSub(EL, ER, "kw.ch.d"), CB, "kw.ch.es");
-            if (PrevOnRight) {
-              MaskSignPos = !MaskSignPos;
-            }
-          }
-          if (idx + 1 < Chain.size()) {
-            EncPrev = insertOpaqueBarrier(B, M, EncPrev, "kw.ch.step");
+            EL = encInput(B, L);
+            ER = EncPrev;
+            PrevOnRight = true;
           }
         }
 
-        BinaryOperator *Sink = Chain.back();
-        IRBuilder<> SB(Sink);
-        Value *RecMask = UseQuadBoundary ? decodeFullQuad(SB, M, EncodedMask, QKey)
-                                         : decodeArxBijection(SB, EncodedMask, AKey);
-        Value *Unmasked = MaskSignPos ? SB.CreateSub(EncPrev, RecMask, "kw.ch.um")
-                                      : SB.CreateAdd(EncPrev, RecMask, "kw.ch.um");
-        Value *Decoded =
-            SB.CreateMul(SB.CreateSub(Unmasked, CB, "kw.ch.du"), CInvA, "kw.ch.dec");
-        Sink->replaceAllUsesWith(Decoded);
-        for (auto It = Chain.rbegin(); It != Chain.rend(); ++It) {
-          if ((*It)->use_empty()) (*It)->eraseFromParent();
+        if (BO->getOpcode() == Instruction::Add) {
+          EncPrev = B.CreateSub(B.CreateAdd(EL, ER, "kw.ch.s"), CB, "kw.ch.ea");
+        } else {
+          EncPrev = B.CreateAdd(B.CreateSub(EL, ER, "kw.ch.d"), CB, "kw.ch.es");
+          if (PrevOnRight) {
+            MaskSignPos = !MaskSignPos;
+          }
         }
-        EncodedOps += static_cast<unsigned>(Chain.size());
-      } else {
-        auto splitVal = [&](IRBuilder<> &B, Value *V) -> std::pair<Value *, Value *> {
-          uint64_t RMask = (nextRand(rng) | 1ULL) & Mask;
-          Value *S1 = insertOpaqueBarrier(B, M, ConstantInt::get(Ty, RMask), "kw.sh.r");
-          Value *S0 = insertOpaqueBarrier(B, M, B.CreateXor(V, S1, "kw.sh.x"), "kw.sh.s0");
-          return {S0, S1};
-        };
+        if (idx + 1 < Chain.size()) {
+          EncPrev = insertOpaqueBarrier(B, M, EncPrev, "kw.ch.step");
+        }
+      }
 
-        std::pair<Value *, Value *> CurShare{nullptr, nullptr};
-        for (size_t idx = 0; idx < Chain.size(); ++idx) {
-          BinaryOperator *BO = Chain[idx];
-          IRBuilder<> B(BO);
-          Value *L = BO->getOperand(0);
-          Value *R = BO->getOperand(1);
-          std::pair<Value *, Value *> LS, RS;
-          if (idx == 0) {
-            LS = splitVal(B, L);
+      BinaryOperator *Sink = Chain.back();
+      IRBuilder<> SB(Sink);
+      Value *RecMask = UseQuadBoundary ? decodeFullQuad(SB, M, EncodedMask, QKey)
+                                       : decodeArxBijection(SB, EncodedMask, AKey);
+      Value *Unmasked = MaskSignPos ? SB.CreateSub(EncPrev, RecMask, "kw.ch.um")
+                                    : SB.CreateAdd(EncPrev, RecMask, "kw.ch.um");
+      Value *Decoded =
+          SB.CreateMul(SB.CreateSub(Unmasked, CB, "kw.ch.du"), CInvA, "kw.ch.dec");
+      Sink->replaceAllUsesWith(Decoded);
+      for (auto It = Chain.rbegin(); It != Chain.rend(); ++It) {
+        if ((*It)->use_empty()) (*It)->eraseFromParent();
+      }
+      EncodedOps += static_cast<unsigned>(Chain.size());
+    } else {
+      auto splitVal = [&](IRBuilder<> &B, Value *V) -> std::pair<Value *, Value *> {
+        uint64_t RMask = (nextRand(rng) | 1ULL) & Mask;
+        Value *S1 = insertOpaqueBarrier(B, M, ConstantInt::get(Ty, RMask), "kw.sh.r");
+        Value *S0 = insertOpaqueBarrier(B, M, B.CreateXor(V, S1, "kw.sh.x"), "kw.sh.s0");
+        return {S0, S1};
+      };
+
+      std::pair<Value *, Value *> CurShare{nullptr, nullptr};
+      for (size_t idx = 0; idx < Chain.size(); ++idx) {
+        BinaryOperator *BO = Chain[idx];
+        IRBuilder<> B(BO);
+        Value *L = BO->getOperand(0);
+        Value *R = BO->getOperand(1);
+        std::pair<Value *, Value *> LS, RS;
+        if (idx == 0) {
+          LS = splitVal(B, L);
+          RS = splitVal(B, R);
+        } else {
+          BinaryOperator *PrevBO = Chain[idx - 1];
+          if (L == PrevBO) {
+            LS = CurShare;
             RS = splitVal(B, R);
           } else {
-            BinaryOperator *PrevBO = Chain[idx - 1];
-            if (L == PrevBO) {
-              LS = CurShare;
-              RS = splitVal(B, R);
-            } else {
-              LS = splitVal(B, L);
-              RS = CurShare;
-            }
+            LS = splitVal(B, L);
+            RS = CurShare;
           }
-          Value *N0 = B.CreateXor(LS.first, RS.first, "kw.sh.n0");
-          Value *N1 = B.CreateXor(LS.second, RS.second, "kw.sh.n1");
-          CurShare = {N0, N1};
         }
-
-        BinaryOperator *Sink = Chain.back();
-        IRBuilder<> SB(Sink);
-        Value *Decoded = SB.CreateXor(CurShare.first, CurShare.second, "kw.sh.dec");
-        Sink->replaceAllUsesWith(Decoded);
-        for (auto It = Chain.rbegin(); It != Chain.rend(); ++It) {
-          if ((*It)->use_empty()) (*It)->eraseFromParent();
-        }
-        EncodedOps += static_cast<unsigned>(Chain.size());
+        Value *N0 = B.CreateXor(LS.first, RS.first, "kw.sh.n0");
+        Value *N1 = B.CreateXor(LS.second, RS.second, "kw.sh.n1");
+        CurShare = {N0, N1};
       }
+
+      BinaryOperator *Sink = Chain.back();
+      IRBuilder<> SB(Sink);
+      Value *Decoded = SB.CreateXor(CurShare.first, CurShare.second, "kw.sh.dec");
+      Sink->replaceAllUsesWith(Decoded);
+      for (auto It = Chain.rbegin(); It != Chain.rend(); ++It) {
+        if ((*It)->use_empty()) (*It)->eraseFromParent();
+      }
+      EncodedOps += static_cast<unsigned>(Chain.size());
     }
   }
 
@@ -630,6 +663,17 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
   unsigned TotalSubs = 0;
 
   DominatorTree DT(F);
+
+  AllocaInst *MbaScratch = nullptr;
+  auto ensureMbaScratch = [&]() -> AllocaInst * {
+    if (MbaScratch || F.empty() || F.isPresplitCoroutine()) return MbaScratch;
+    BasicBlock &Entry = F.getEntryBlock();
+    IRBuilder<> EB(&Entry, Entry.getFirstInsertionPt());
+    Type *I64 = Type::getInt64Ty(M.getContext());
+    MbaScratch = EB.CreateAlloca(ArrayType::get(I64, 4), nullptr, "kw.m3.mem");
+    MbaScratch->setAlignment(Align(16));
+    return MbaScratch;
+  };
 
   TotalSubs += encodePersistentChains(F, M, std::min(densityPct, 75u), DT, rng);
 
@@ -720,9 +764,9 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
       Value *Z = harvestDominatingZ(B, M, F, GEP->getParent(), DT, Idx->getType(), Idx, nullptr,
                                     Pool, AllowPoolKeys, rng);
       if (!Z) continue;
-      Value *ObfIdx =
-          emitSynthesized3VarMba(B, M, Instruction::Add, Idx, ConstantInt::get(Idx->getType(), 0),
-                                 Z, rng);
+      Value *ObfIdx = emitSynthesized3VarMba(B, M, Instruction::Add, Idx,
+                                             ConstantInt::get(Idx->getType(), 0), Z,
+                                             ensureMbaScratch(), rng);
       if (ObfIdx) {
         GEP->setOperand(1, ObfIdx);
         ++TotalSubs;
@@ -797,7 +841,8 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
         Value *Z = harvestDominatingZ(B, M, F, BO->getParent(), DT, Ty, LHS, RHS, Pool,
                                       AllowPoolKeys, rng);
         if (Z) {
-          Replacement = emitSynthesized3VarMba(B, M, BO->getOpcode(), LHS, RHS, Z, rng);
+          AllocaInst *Scratch = Ty->isVectorTy() ? nullptr : ensureMbaScratch();
+          Replacement = emitSynthesized3VarMba(B, M, BO->getOpcode(), LHS, RHS, Z, Scratch, rng);
         }
       }
 

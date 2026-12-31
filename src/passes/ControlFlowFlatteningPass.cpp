@@ -191,6 +191,7 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
 
   IRBuilder<> EntryB(Entry, Entry->getFirstInsertionPt());
   AllocaInst *StateVar = EntryB.CreateAlloca(I32, nullptr, "kw.cff.state");
+  AllocaInst *PathAcc = EntryB.CreateAlloca(I64, nullptr, "kw.cff.pacc");
   AllocaInst *ShadowSlot = EntryB.CreateAlloca(I64, nullptr, "kw.cff.shadow");
 
   std::vector<BasicBlock *> decoyBBs;
@@ -249,7 +250,11 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
 
     IRBuilder<> DB(Hub);
     LoadInst *RawState = DB.CreateLoad(I32, StateVar, true, "kw.cff.cur");
-    Value *CurState = insertOpaqueBarrier(DB, M, RawState, "kw.cff.cbar");
+    Value *CurMasked = insertOpaqueBarrier(DB, M, RawState, "kw.cff.cbar");
+    LoadInst *CurPath = DB.CreateLoad(I64, PathAcc, true, "kw.cff.pcur");
+    Value *CurPath32 = DB.CreateTrunc(CurPath, I32, "kw.cff.p32");
+    Value *CurState = DB.CreateSub(DB.CreateOr(CurMasked, CurPath32, "kw.cff.po"),
+                                   DB.CreateAnd(CurMasked, CurPath32, "kw.cff.pa"), "kw.cff.pu");
 
     Value *Unmasked = CurState;
     if (AllowPoolKeys) {
@@ -302,22 +307,42 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
     }
   }
 
-  auto emitDiffUncond = [&](IRBuilder<> &B, uint32_t CurId, uint32_t NextId) {
+  auto stepPathAndMask = [&](IRBuilder<> &B, Value *NextRaw) -> Value * {
+    LoadInst *OldP = B.CreateLoad(I64, PathAcc, true, "kw.cff.op");
+    uint64_t PSalt = nextRand(rng) | 1ULL;
+    uint64_t PMul = nextRand(rng) | 1ULL;
+    unsigned PRot = 7u + static_cast<unsigned>(nextRand(rng) % 45u);
+    Value *NewP = emitSBoxArxStep64(B, M, OldP, ConstantInt::get(I64, PSalt), Pool, PMul, PRot,
+                                    "kw.cff.np");
+    B.CreateStore(NewP, PathAcc, true);
+    Value *NewP32 = B.CreateTrunc(NewP, I32, "kw.cff.np32");
+    return B.CreateSub(B.CreateOr(NextRaw, NewP32, "kw.cff.no"),
+                       B.CreateAnd(NextRaw, NewP32, "kw.cff.na"), "kw.cff.nm");
+  };
+
+  auto loadUnmaskedCur = [&](IRBuilder<> &B) -> Value * {
     LoadInst *RawCur = B.CreateLoad(I32, StateVar, true, "kw.cff.cs");
-    Value *Cur = insertOpaqueBarrier(B, M, RawCur, "kw.cff.cb");
+    Value *CurM = insertOpaqueBarrier(B, M, RawCur, "kw.cff.cb");
+    LoadInst *OldP = B.CreateLoad(I64, PathAcc, true, "kw.cff.cp");
+    Value *OldP32 = B.CreateTrunc(OldP, I32, "kw.cff.cp32");
+    return B.CreateSub(B.CreateOr(CurM, OldP32, "kw.cff.co"),
+                       B.CreateAnd(CurM, OldP32, "kw.cff.ca"), "kw.cff.cu");
+  };
+
+  auto emitDiffUncond = [&](IRBuilder<> &B, uint32_t CurId, uint32_t NextId) {
+    Value *Cur = loadUnmaskedCur(B);
     uint32_t OddM = static_cast<uint32_t>((nextRand(rng) | 1ULL));
     uint32_t XorC = static_cast<uint32_t>(nextRand(rng) | 1ULL);
     uint32_t AddC = (NextId ^ XorC) - (CurId * OddM);
     Value *MulV = B.CreateMul(Cur, ConstantInt::get(I32, OddM), "kw.cff.dm");
     Value *AddV = B.CreateAdd(MulV, ConstantInt::get(I32, AddC), "kw.cff.da");
     Value *NextV = B.CreateXor(AddV, ConstantInt::get(I32, XorC), "kw.cff.dn");
-    B.CreateStore(NextV, StateVar, true);
+    B.CreateStore(stepPathAndMask(B, NextV), StateVar, true);
   };
 
   auto emitDiffCond = [&](IRBuilder<> &B, Value *Cond, uint32_t CurId, uint32_t TrueId,
                           uint32_t FalseId) {
-    LoadInst *RawCur = B.CreateLoad(I32, StateVar, true, "kw.cff.cs");
-    Value *Cur = insertOpaqueBarrier(B, M, RawCur, "kw.cff.cb");
+    Value *Cur = loadUnmaskedCur(B);
     uint32_t OddM = static_cast<uint32_t>((nextRand(rng) | 1ULL));
     uint32_t XorC = static_cast<uint32_t>(nextRand(rng) | 1ULL);
     uint32_t DJ = (TrueId ^ XorC) - (CurId * OddM);
@@ -330,19 +355,24 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
     Value *MulV = B.CreateMul(Cur, ConstantInt::get(I32, OddM), "kw.cff.dm");
     Value *NextV = B.CreateXor(B.CreateAdd(MulV, Delta, "kw.cff.da"),
                                ConstantInt::get(I32, XorC), "kw.cff.dn");
-    B.CreateStore(NextV, StateVar, true);
+    B.CreateStore(stepPathAndMask(B, NextV), StateVar, true);
   };
 
   auto emitEntryStateInit = [&](IRBuilder<> &B, Value *TargetState) {
+    Value *P0 = emitArgEntangledSeed64(B, M, F, Pool, AllowPoolKeys, rng, "kw.cff.p0");
+    B.CreateStore(P0, PathAcc, true);
+    Value *P0_32 = B.CreateTrunc(P0, I32, "kw.cff.p032");
+    Value *PathMasked = B.CreateSub(B.CreateOr(TargetState, P0_32, "kw.cff.pmo"),
+                                    B.CreateAnd(TargetState, P0_32, "kw.cff.pma"), "kw.cff.pm");
     if (AllowPoolKeys) {
       unsigned ESlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
       uint32_t EK = static_cast<uint32_t>(Pool.Values[ESlot]);
       Value *K32 = B.CreateTrunc(loadKeyPoolSlot(B, M, Pool, ESlot, "kw.cff.ek"), I32, "kw.cff.ek32");
-      Value *Blinded = B.CreateXor(B.CreateXor(TargetState, ConstantInt::get(I32, EK), "kw.cff.es"),
+      Value *Blinded = B.CreateXor(B.CreateXor(PathMasked, ConstantInt::get(I32, EK), "kw.cff.es"),
                                    K32, "kw.cff.ev");
       B.CreateStore(Blinded, StateVar, true);
     } else {
-      B.CreateStore(insertOpaqueBarrier(B, M, TargetState, "kw.cff.ev"), StateVar, true);
+      B.CreateStore(insertOpaqueBarrier(B, M, PathMasked, "kw.cff.ev"), StateVar, true);
     }
   };
 
@@ -403,8 +433,7 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
     } else if (auto *SwInst = dyn_cast<SwitchInst>(Term)) {
       if (SwInst->getNumCases() <= 64) {
         IRBuilder<> B(SwInst);
-        LoadInst *RawCur = B.CreateLoad(I32, StateVar, true, "kw.cff.cs");
-        Value *Cur = insertOpaqueBarrier(B, M, RawCur, "kw.cff.cb");
+        Value *Cur = loadUnmaskedCur(B);
         uint32_t OddM = static_cast<uint32_t>((nextRand(rng) | 1ULL));
         uint32_t XorC = static_cast<uint32_t>(nextRand(rng) | 1ULL);
         uint32_t DefDelta = (stateIdMap[SwInst->getDefaultDest()] ^ XorC) - (CurId * OddM);
@@ -424,7 +453,7 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
             B.CreateAdd(B.CreateMul(Cur, ConstantInt::get(I32, OddM), "kw.cff.dm"), Delta,
                         "kw.cff.da"),
             ConstantInt::get(I32, XorC), "kw.cff.dn");
-        B.CreateStore(NextV, StateVar, true);
+        B.CreateStore(stepPathAndMask(B, NextV), StateVar, true);
         SwInst->eraseFromParent();
         BranchInst::Create(TargetHub, BB);
         wireableRealBlocks.push_back(BB);

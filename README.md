@@ -9,7 +9,7 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT" /></a>
   </p>
   <p>
-    Out-of-tree C++17 LLVM IR obfuscation plugin with fourteen composable passes: lazy 24-round ARX key-pool derivation, 3-mode string encryption (per-load permuted decoding, inline polymorphic stack decrypt + PRNG noise wipe, and obfuscated ctor fallback), 2-share split and AoS-to-SoA data table obfuscation, function merging, bytecode virtualization with dual provenance-safe register files, pure-IR anti-decompiler stack packing and rotate breaking, basic block splitting, bijection and dual-clone bogus control flow, differential multi-hub indirect-branch control-flow flattening, indirect branches and calls, provenance-safe GEP offset blinding, full 10-predicate comparison obfuscation, key-pool constant blinding, and 3-variable synthesized MBA with persistent encoded chains.
+    Out-of-tree C++17 LLVM IR obfuscation plugin with fourteen composable passes: lazy 24-round ARX key-pool derivation paired with a 2-share masked 256-byte S-box, 3-mode string encryption, 2-share split and AoS-to-SoA data table obfuscation, function merging, encoded-domain bytecode virtualization with input-entangled S-box-ARX state evolution, pure-IR anti-decompiler stack packing, basic block splitting, bijection and dual-clone bogus control flow, input-entangled differential multi-hub indirect-branch control-flow flattening, indirect branches and calls, provenance-safe GEP offset blinding, full 10-predicate comparison obfuscation, key-pool constant blinding, and aliased-memory 3-variable synthesized MBA with persistent encoded chains.
   </p>
   <p>
     <a href="https://github.com/Kxwie-Studios/kiwi-llvm/releases/latest">Releases</a> ·
@@ -26,18 +26,18 @@ An early `registerPipelineStartEPCallback` pass marks internal `kiwi_obf`-annota
 | --- | --- | --- |
 | String encryption v2 | `str` / `kiwi-str` | Uses an intra-procedural `Use` worklist up to 1024 bytes for C, UTF-16 `u"..."`, and Rust strings. Pure `GEP -> Load` strings decode individual bytes inline from index-permuted tables so plaintext never sits contiguously in memory. Callsite-bounded strings decrypt via inlined per-site loops and wipe stack buffers with volatile PRNG noise. Escaping globals fall back to an obfuscated atomic `cmpxchg` constructor. |
 | Constant data obfuscation | `data` / `kiwi-data` | Splits internal constant integer arrays into two decoy-padded permuted tables reconstructed inline with a 64-bit ARX-Mul mask against a key-pool slot, and shreds constant integer-struct arrays from AoS into separate split-SoA per-field arrays. |
-| Bytecode virtualization | `vm` / `kiwi-vm` | Compiles eligible non-EH, non-vararg functions into a per-function shuffled bytecode ISA with 56 multi-alias handler blocks across 64 dispatch slots, rolling-key encoded `i64` registers plus provenance-safe `ptr` registers (zero `ptrtoint`), fused superinstructions (`ADD_MUL`, `XOR_ROTL`, `LOAD_XOR`), encrypted immediate pools, rolling PC and previous-byte ARX bytecode encryption, and 3 independently permuted `indirectbr` hubs routed dynamically by live PC and register mask state. Generated interpreters run through `bcf`, `gep`, `const`, and `mba`. |
+| Bytecode virtualization | `vm` / `kiwi-vm` | Compiles eligible non-EH, non-vararg functions into a per-function shuffled bytecode ISA with 56 multi-alias handler blocks across 64 dispatch slots, rolling-key encoded `i64` registers (`kw.vm.rkeys`) rotated under an input-entangled 256-byte S-box-ARX accumulator (`kw.vm.sacc`), provenance-safe `ptr` registers (zero `ptrtoint`), encoded-domain ALU aliases that compute without materializing plaintext operands, fused superinstructions (`ADD_MUL`, `XOR_ROTL`, `LOAD_XOR`), encrypted immediate pools, rolling PC and previous-byte ARX bytecode encryption, and 3 independently permuted `indirectbr` hubs routed dynamically by live PC, `sacc`, and register mask state. Generated interpreters run through `bcf`, `gep`, `const`, and `mba`. |
 | Function merging | `merge` / `kiwi-merge` | Folds internal non-vararg, non-address-taken, non-EH functions into unified `fastcc` super-functions with shuffled encoded argument frames so downstream flattening interleaves their blocks inside one dispatcher. |
 | Basic block splitting | `split` / `kiwi-split` | Breaks non-EH blocks with at least two candidate instructions (including entry blocks after static allocas) so small helpers get CFG structure before BCF and CFF. |
 | Anti-decompiler | `antidecomp` / `kiwi-antidecomp` | Packs eligible static local allocas and decoy slots into one flat `[N x i8]` frame accessed through blinded byte GEPs with an opaque dead-sink call, and breaks `fshl`/`fshr`/manual rotate idioms. |
 | Bogus control flow v2 | `bcf` / `kiwi-bcf` | Guards blocks with asymmetric disguised-twin 64-bit Rivest degree-3 polynomial (Horner vs split blinded monomial) and round-0 absorbed 4-round Feistel opaque predicates with zero `v ^ c` twin signatures, plus side-effecting junk blocks and 50/50 live dual-cloned diversified paths (`KIWI_LLVM_BCF_CLONE_PROB`). |
-| Control-flow flattening v2 | `cff` / `kiwi-cff` | Flattens branches and switches using differential state updates (no key cancellation or plain `select` targets), 2 to 3 shuffled `.data.rel.ro` `indirectbr` hubs, XOR-encoded demoted stack spills, and opaque-wired side-effecting decoys. |
+| Control-flow flattening v2 | `cff` / `kiwi-cff` | Flattens branches and switches using differential state updates masked against an input-entangled 64-bit S-box-ARX path accumulator (`kw.cff.pacc`) stepped on every transition, 2 to 3 shuffled `.data.rel.ro` `indirectbr` hubs, XOR-encoded demoted stack spills, and opaque-wired side-effecting decoys. |
 | Indirect branching v2 | `ibr` / `kiwi-ibr` | Rewrites remaining `br` and `switch` terminators into `indirectbr` loads from shuffled constant `.data.rel.ro` `blockaddress` tables indexed with key-pool and MBA expressions. |
 | Indirect calls | `icall` / `kiwi-icall` | Routes direct non-intrinsic calls through a constant shuffled per-module function pointer table indexed via key-pool slots and MBA XOR expressions. |
 | GEP offset blinding | `gep` / `kiwi-gep` | Lowers constant struct and array `getelementptr` offsets into provenance-safe `getelementptr i8` with affine or XOR offsets blinded against random key-pool slots. |
 | Comparison obfuscation v2 | `cmp` / `kiwi-cmp` | Rewrites all 10 `icmp` predicates across `i8`, `i16`, `i32`, and `i64`: `eq`/`ne` against constants compile into bijective-hash compares `P(a) == P(C)` so target literals disappear, and ordering predicates lower into borrow-bit arithmetic fed into MBA. |
 | Constant blinding v2 | `const` / `kiwi-const` | Blinds `i8`/`i16`/`i32`/`i64` immediates (`>= 2`) and shift counts in arithmetic, compares, selects, stores, returns, and call arguments against random key-pool slots. |
-| MBA v3 | `mba` / `kiwi-mba` | Runs last on scalar and fixed SIMD integer ops (`depth 1..3`), combining live key-pool coupled 3-variable truth-table synthesized identities, persistent cross-instruction affine and 2-share encoded chains (with full-width Hensel-Newton invertible quadratic polynomials and 2-round ARX bijections), constant multiply splitting, branchless `select` lowering, and dynamic GEP index obfuscation. |
+| MBA v3 | `mba` / `kiwi-mba` | Runs last on scalar and fixed SIMD integer ops (`depth 1..3`), combining live key-pool coupled 3-variable truth-table synthesized identities with aliased volatile 4-slot stack scratchpad bounces (`kw.m3.mem`), persistent cross-instruction affine and 2-share encoded chains (with full-width Hensel-Newton invertible quadratic polynomials and 2-round ARX bijections), constant multiply splitting, branchless `select` lowering, and dynamic GEP index obfuscation. |
 
 Runtime keys live in a 16-slot `InternalLinkage` pool (`kw.key.pool.*`) initialized to dummy noise in `.data` and derived by an obfuscated 24-round ARX KDF (`__kiwi_key_init_*`) using a 3-state atomic `cmpxchg` lock. By default (`KIWI_LLVM_LAZY_INIT=1`), readers trigger initialization lazily on function entry so breaking at `main` only sees dummy noise in `.data`. Setting `KIWI_LLVM_LAZY_INIT=0` switches back to a priority-100 `.init_array` constructor. Shared libraries (`-fPIC -shared`) export zero `kw.*` symbols, C++ exception pads skip CFG passes cleanly, and Full LTO (`-flto`) and ThinLTO (`-flto=thin`) avoid double-obfuscation via a module metadata sentinel.
 
@@ -132,12 +132,12 @@ Measured on `tests/test_suite.c` (binary size, IR delta, secret leakage) and `te
 
 | Preset | Bytes | Size ratio | BB delta | Inst delta | ns / op | Slowdown | Secret leak |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `baseline` | 21,216 | 1.00x | - | - | 11.05 | 1.00x | yes |
-| `light` | 231,536 | 10.91x | 215 -> 309 | 8,571 -> 50,674 | 46.05 | 4.17x | yes |
-| `balanced` | 762,264 | 35.93x | 341 -> 1,007 | 9,492 -> 163,709 | 741.64 | 67.12x | no |
-| `standard` | 883,576 | 41.65x | 356 -> 1,745 | 9,971 -> 175,121 | 664.70 | 60.15x | no |
-| `strong` | 1,313,760 | 61.92x | 356 -> 2,631 | 9,971 -> 248,481 | 1,134.43 | 102.66x | no |
-| `max` | 1,864,784 | 87.90x | 739 -> 3,209 | 50,371 -> 359,848 | 2,670.27 | 241.65x | no |
+| `baseline` | 21,216 | 1.00x | - | - | 9.33 | 1.00x | yes |
+| `light` | 284,888 | 13.43x | 233 -> 351 | 10,300 -> 65,377 | 147.84 | 15.85x | yes |
+| `balanced` | 1,040,792 | 49.06x | 359 -> 1,038 | 11,226 -> 234,958 | 1,277.29 | 136.90x | no |
+| `standard` | 1,244,184 | 58.64x | 374 -> 1,806 | 11,705 -> 262,614 | 849.72 | 91.07x | no |
+| `strong` | 1,788,952 | 84.32x | 374 -> 2,685 | 11,705 -> 378,211 | 1,678.22 | 179.87x | no |
+| `max` | 2,409,656 | 113.58x | 865 -> 3,516 | 62,270 -> 501,566 | 3,488.90 | 373.94x | no |
 
 ## License
 

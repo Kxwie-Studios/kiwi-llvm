@@ -36,7 +36,9 @@ unsigned runGepObfuscation(Function &F, Module &M, RuntimeKeyPool &Pool, unsigne
       if (!GEP || GEP->getType()->isVectorTy()) continue;
       Value *BasePtr = GEP->getPointerOperand();
       if (BasePtr->getType()->isVectorTy()) continue;
-      if (BasePtr == Pool.PoolGV || BasePtr == Pool.SeedTableGV) continue;
+      if (BasePtr == Pool.PoolGV || BasePtr == Pool.SeedTableGV || BasePtr == Pool.SBoxS0GV ||
+          BasePtr == Pool.SBoxS1GV)
+        continue;
 
       unsigned IdxBits = DL.getIndexTypeSizeInBits(BasePtr->getType());
       if (IdxBits != 32 && IdxBits != 64) continue;

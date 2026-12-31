@@ -19,7 +19,7 @@
 #include <vector>
 
 #ifndef KIWI_LLVM_VERSION
-#define KIWI_LLVM_VERSION "v2.0.0"
+#define KIWI_LLVM_VERSION "v2.1.0"
 #endif
 
 using namespace llvm;
@@ -379,6 +379,14 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
           Pool.SeedTableGV->eraseFromParent();
           Pool.SeedTableGV = nullptr;
         }
+        if (Pool.SBoxS0GV && Pool.SBoxS0GV->use_empty()) {
+          Pool.SBoxS0GV->eraseFromParent();
+          Pool.SBoxS0GV = nullptr;
+        }
+        if (Pool.SBoxS1GV && Pool.SBoxS1GV->use_empty()) {
+          Pool.SBoxS1GV->eraseFromParent();
+          Pool.SBoxS1GV = nullptr;
+        }
       } else {
         if (Pool.InitFn && !OverrideMask.has_value()) {
           Function &KdfFn = *Pool.InitFn;
@@ -419,8 +427,10 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
           if (Readers.empty()) {
             attachCtorPoolInit(M, Pool);
           } else {
-            for (Function *ReaderFn : Readers) {
-              injectLazyPoolInit(*ReaderFn, Pool);
+            for (Function &Fn : M) {
+              if (Readers.count(&Fn)) {
+                injectLazyPoolInit(Fn, Pool);
+              }
             }
           }
         } else {

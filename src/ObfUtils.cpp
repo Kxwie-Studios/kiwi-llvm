@@ -265,6 +265,30 @@ void ensureRuntimeKeyPool(Module &M, RuntimeKeyPool &Pool, std::mt19937_64 &rng)
                                    ConstantInt::get(I8, 0), "kw.key.once." + Suffix);
   Pool.OnceGV->setAlignment(Align(1));
 
+  for (unsigned i = 0; i < 256; ++i) {
+    Pool.SBoxVals[i] = static_cast<uint8_t>(i);
+  }
+  for (unsigned i = 255; i > 0; --i) {
+    unsigned j = static_cast<unsigned>(nextRand(rng) % (i + 1u));
+    std::swap(Pool.SBoxVals[i], Pool.SBoxVals[j]);
+  }
+  std::array<uint8_t, 256> SBoxShare0{};
+  std::array<uint8_t, 256> SBoxShare1{};
+  for (unsigned i = 0; i < 256; ++i) {
+    uint8_t m = static_cast<uint8_t>(nextRand(rng) & 0xFFu);
+    SBoxShare0[i] = m;
+    SBoxShare1[i] = Pool.SBoxVals[i] ^ m;
+  }
+  ArrayType *SBoxArrTy = ArrayType::get(I8, 256);
+  Pool.SBoxS0GV = new GlobalVariable(M, SBoxArrTy, true, GlobalValue::InternalLinkage,
+                                     ConstantDataArray::get(Ctx, ArrayRef<uint8_t>(SBoxShare0)),
+                                     "kw.sbox.s0." + Suffix);
+  Pool.SBoxS0GV->setAlignment(Align(16));
+  Pool.SBoxS1GV = new GlobalVariable(M, SBoxArrTy, true, GlobalValue::InternalLinkage,
+                                     ConstantDataArray::get(Ctx, ArrayRef<uint8_t>(SBoxShare1)),
+                                     "kw.sbox.s1." + Suffix);
+  Pool.SBoxS1GV->setAlignment(Align(16));
+
   const uint64_t MixMul = nextRand(rng) | 1ULL;
   const uint64_t AddConst = nextRand(rng) | 1ULL;
   const uint64_t RoundMul = nextRand(rng) | 1ULL;
@@ -449,6 +473,93 @@ Value *loadKeyPoolSlot(IRBuilder<> &B, Module &M, RuntimeKeyPool &Pool, unsigned
       Name + ".p");
   LoadInst *Raw = B.CreateLoad(I64, Ptr, true, Name + ".r");
   return insertOpaqueBarrier(B, M, Raw, Name);
+}
+
+Value *emitSBoxArxStep64(IRBuilder<> &B, Module &M, Value *State64, Value *Salt64,
+                         RuntimeKeyPool &Pool, uint64_t Mul, unsigned Rot, const Twine &Name) {
+  LLVMContext &Ctx = M.getContext();
+  Type *I8 = Type::getInt8Ty(Ctx);
+  Type *I64 = Type::getInt64Ty(Ctx);
+  ArrayType *SBoxArrTy = ArrayType::get(I8, 256);
+  Value *Zero64 = ConstantInt::get(I64, 0);
+
+  Value *V0 = B.CreateMul(B.CreateAdd(State64, Salt64, Name + ".a"),
+                          ConstantInt::get(I64, Mul | 1ULL), Name + ".m");
+  Value *V1 = B.CreateXor(V0, createRotl64(B, V0, (Rot % 53u) + 5u), Name + ".r");
+
+  if (!Pool.SBoxS0GV || !Pool.SBoxS1GV) {
+    return insertOpaqueBarrier(
+        B, M, B.CreateXor(V1, B.CreateLShr(V1, ConstantInt::get(I64, 19), Name + ".s"), Name + ".x"),
+        Name);
+  }
+
+  Value *Idx0 = B.CreateAnd(V1, ConstantInt::get(I64, 0xFFu), Name + ".i0");
+  Value *Idx1 = B.CreateAnd(B.CreateLShr(V1, ConstantInt::get(I64, 24), Name + ".hi"),
+                            ConstantInt::get(I64, 0xFFu), Name + ".i1");
+
+  Value *B0A = B.CreateLoad(
+      I8, B.CreateInBoundsGEP(SBoxArrTy, Pool.SBoxS0GV, {Zero64, Idx0}, Name + ".p0a"),
+      Name + ".a0");
+  Value *B0B = B.CreateLoad(
+      I8, B.CreateInBoundsGEP(SBoxArrTy, Pool.SBoxS1GV, {Zero64, Idx0}, Name + ".p0b"),
+      Name + ".b0");
+  Value *S0 = B.CreateZExt(B.CreateXor(B0A, B0B, Name + ".s0"), I64, Name + ".z0");
+
+  Value *B1A = B.CreateLoad(
+      I8, B.CreateInBoundsGEP(SBoxArrTy, Pool.SBoxS0GV, {Zero64, Idx1}, Name + ".p1a"),
+      Name + ".a1");
+  Value *B1B = B.CreateLoad(
+      I8, B.CreateInBoundsGEP(SBoxArrTy, Pool.SBoxS1GV, {Zero64, Idx1}, Name + ".p1b"),
+      Name + ".b1");
+  Value *S1 = B.CreateZExt(B.CreateXor(B1A, B1B, Name + ".s1"), I64, Name + ".z1");
+
+  Value *Fold = B.CreateXor(B.CreateShl(S0, ConstantInt::get(I64, 11), Name + ".l0"),
+                            B.CreateShl(S1, ConstantInt::get(I64, 43), Name + ".l1"), Name + ".f");
+  Value *Out = B.CreateXor(
+      B.CreateXor(V1, B.CreateLShr(V1, ConstantInt::get(I64, 19), Name + ".sh"), Name + ".x1"),
+      Fold, Name + ".x2");
+  return insertOpaqueBarrier(B, M, Out, Name);
+}
+
+Value *emitArgEntangledSeed64(IRBuilder<> &B, Module &M, Function &F, RuntimeKeyPool &Pool,
+                              bool AllowPoolKeys, std::mt19937_64 &rng, const Twine &Name) {
+  LLVMContext &Ctx = M.getContext();
+  Type *I64 = Type::getInt64Ty(Ctx);
+
+  Value *Acc = nullptr;
+  if (AllowPoolKeys && Pool.PoolGV) {
+    unsigned Slot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+    Acc = loadKeyPoolSlot(B, M, Pool, Slot, Name + ".kp");
+  } else if (Pool.SeedTableGV) {
+    ArrayType *SeedArrTy = ArrayType::get(I64, 32);
+    unsigned Slot = static_cast<unsigned>(nextRand(rng) % 32u);
+    Value *Ptr = B.CreateInBoundsGEP(
+        SeedArrTy, Pool.SeedTableGV, {ConstantInt::get(I64, 0), ConstantInt::get(I64, Slot)},
+        Name + ".sp");
+    Acc = insertOpaqueBarrier(B, M, B.CreateLoad(I64, Ptr, true, Name + ".sr"), Name + ".sb");
+  } else {
+    Acc = insertOpaqueBarrier(B, M, ConstantInt::get(I64, nextRand(rng) | 1ULL), Name + ".c0");
+  }
+
+  for (Argument &Arg : F.args()) {
+    Type *ATy = Arg.getType();
+    if (!ATy->isIntegerTy()) continue;
+    unsigned W = ATy->getIntegerBitWidth();
+    if (W == 0 || W > 64) continue;
+    Value *A64 = (W == 64) ? static_cast<Value *>(&Arg) : B.CreateZExt(&Arg, I64, Name + ".ae");
+    Acc = B.CreateAdd(B.CreateMul(B.CreateXor(Acc, A64, Name + ".ax"),
+                                  ConstantInt::get(I64, nextRand(rng) | 1ULL), Name + ".am"),
+                      ConstantInt::get(I64, nextRand(rng) | 1ULL), Name + ".aa");
+  }
+
+  for (unsigned r = 0; r < 4; ++r) {
+    uint64_t Salt = nextRand(rng) | 1ULL;
+    uint64_t Mul = nextRand(rng) | 1ULL;
+    unsigned Rot = 7u + static_cast<unsigned>(nextRand(rng) % 45u);
+    Acc = emitSBoxArxStep64(B, M, Acc, ConstantInt::get(I64, Salt), Pool, Mul, Rot,
+                            Name + ".r" + Twine(r));
+  }
+  return Acc;
 }
 
 static void collectPoolReadersRec(const Value *V, const Function *SkipFn,
