@@ -7,6 +7,7 @@
 #define KIWI_NOINLINE __attribute__((noinline))
 #define KIWI_OBF __attribute__((annotate("kiwi_obf")))
 #define KIWI_OBF_CUSTOM __attribute__((annotate("kiwi_obf:cff,mba")))
+#define KIWI_OBF_VM __attribute__((annotate("kiwi_obf:vm")))
 #define KIWI_NOOBF __attribute__((annotate("kiwi_noobf")))
 
 typedef struct {
@@ -17,8 +18,85 @@ typedef struct {
   uint32_t payload[4];
 } PacketHeader;
 
+typedef struct {
+  uint32_t k0;
+  uint32_t k1;
+  uint32_t rot;
+  uint32_t mix;
+} RoundSpec;
+
+static const RoundSpec ROUNDS[4] = {
+    {0x6A09E667u, 0xBB67AE85u, 7u, 0x3C6EF372u},
+    {0xA54FF53Au, 0x510E527Fu, 11u, 0x9B05688Cu},
+    {0x1F83D9ABu, 0x5BE0CD19u, 13u, 0x428A2F98u},
+    {0x71374491u, 0xB5C0FBCFu, 17u, 0xE9B5DBA5u},
+};
+
+static const uint32_t TARGETS[4] = {
+    0x7A4E21C3u,
+    0x9B15D067u,
+    0x3C8F4A2Du,
+    0xE62091B5u,
+};
+
+static const uint8_t FLAG_CT[16] = {
+    0x00, 0x05, 0x11, 0x76, 0x91, 0xA8, 0x03, 0xE3,
+    0x19, 0x00, 0x5D, 0x0B, 0x84, 0x9E, 0x07, 0xD2,
+};
+
+static const char kLoopDomain[] = "KIWI_LOOP_PERLOAD_DOMAIN_3141";
+
 static inline uint32_t rotl32(uint32_t v, unsigned n) {
   return (v << n) | (v >> (32u - n));
+}
+
+KIWI_OBF static uint32_t mix_lane(uint32_t a, uint32_t b) {
+  uint32_t t = (a ^ b) + 0x9E3779B9u;
+  return rotl32(t, 9u) ^ (b * 0x85EBCA6Bu);
+}
+
+KIWI_OBF static uint32_t ks_word(uint32_t s, uint32_t idx) {
+  uint32_t v = s + (idx * 0xC2B2AE35u);
+  return (v ^ (v >> 13)) * 0x27D4EB2Du;
+}
+
+KIWI_NOINLINE KIWI_OBF static uint32_t eval_table_cipher(uint32_t seed, uint32_t steps) {
+  uint32_t acc = seed ^ 0x13572468u;
+  uint32_t scratch[4] = {seed, seed ^ 0xA5A5u, seed + 17u, seed * 3u};
+  for (uint32_t i = 0; i < steps; ++i) {
+    uint32_t idx = (i + seed) & 3u;
+    uint32_t r0 = ROUNDS[idx].k0 ^ acc;
+    uint32_t r1 = ROUNDS[idx].k1 + TARGETS[idx];
+    uint32_t m = mix_lane(r0, r1);
+    acc = ks_word(m ^ ROUNDS[idx].mix, i) ^ rotl32(acc, ROUNDS[idx].rot & 31u);
+    scratch[idx] ^= acc;
+  }
+  for (uint32_t j = 0; j < 16; ++j) {
+    uint32_t fi = (j + seed) & 15u;
+    acc = (acc * 33u) ^ (uint32_t)FLAG_CT[fi] ^ scratch[fi & 3u];
+  }
+  return acc;
+}
+
+KIWI_NOINLINE KIWI_OBF_VM static uint64_t vm_cipher_eval(uint64_t seed, int32_t rounds) {
+  uint32_t buf[4];
+  buf[0] = (uint32_t)seed ^ 0x243F6A88u;
+  buf[1] = (uint32_t)(seed >> 32) ^ 0x85A308D3u;
+  buf[2] = (buf[0] + buf[1]) * 0x45D9F3Bu;
+  buf[3] = rotl32(buf[0] ^ buf[2], 13u);
+
+  int32_t signedAcc = rounds * -7;
+  for (int32_t i = 0; i < rounds; ++i) {
+    uint32_t a = buf[i & 3];
+    uint32_t b = buf[(i + 1) & 3];
+    uint32_t c = (a + b) * 0x9E3779B1u;
+    uint32_t d = rotl32(c ^ (uint32_t)i, 7u);
+    buf[i & 3] = mix_lane(d, b);
+    signedAcc = (signedAcc / 3) + (int32_t)(d & 0x7FFu) - (signedAcc >> 2);
+  }
+  uint64_t hi = (uint64_t)(buf[0] ^ buf[2]);
+  uint64_t lo = (uint64_t)(buf[1] + buf[3]) ^ (uint64_t)(uint32_t)signedAcc;
+  return (hi << 32) | lo;
 }
 
 KIWI_NOINLINE KIWI_OBF static void chacha_quarter(uint32_t s[16], int a, int b, int c, int d) {
@@ -63,14 +141,25 @@ KIWI_NOINLINE KIWI_OBF static uint64_t packet_digest(const PacketHeader *hdr) {
   return acc;
 }
 
-KIWI_NOINLINE KIWI_OBF static uint32_t compare_dispatch(uint16_t a, uint32_t b, uint64_t c) {
+KIWI_NOINLINE KIWI_OBF static uint32_t compare_dispatch(uint16_t a, uint32_t b, uint64_t c,
+                                                        int32_t s) {
   uint32_t score = 0x1234u;
+  uint8_t b8 = (uint8_t)(a & 0xFFu);
+  if (b8 == 0x4Cu) score ^= 0x707u;
+  if (b8 < 0x80u) score += 0x111u;
   if (a == 0x2A4Cu) score ^= 0x10101u;
   if (a != 0x1111u) score += 0x2020u;
+  if (a <= 0x3000u) score ^= 0x333u;
   if (b == 0xDEADBEEFu) score ^= 0x303030u;
   if (b != 0x01020304u) score += 0x4040u;
+  if (b > 0x10000000u) score ^= 0x4444u;
   if (c == 0x1122334455667788ULL) score ^= 0x5050505u;
   if (c != 0x9988776655443322ULL) score += 0x6060u;
+  if (c >= 0x1000000000000000ULL) score ^= 0x5555u;
+  if (s < 0) score ^= 0x6666u;
+  if (s <= -5) score += 0x777u;
+  if (s > 10) score ^= 0x8888u;
+  if (s >= 0) score += 0x999u;
   return score;
 }
 
@@ -274,7 +363,7 @@ static const char *kStageTable[2] = {
 
 static const uint16_t kWideSecret[] = u"KIWI_UTF16_SECRET_5519";
 
-KIWI_NOINLINE KIWI_OBF static uint32_t verify_secret_strings(void) {
+KIWI_NOINLINE KIWI_OBF static uint32_t verify_secret_strings(uint32_t salt) {
   const char *tok = "KIWI_LLVM_SECRET_TOKEN_9421";
   const char *aligned_tok = "KIWI_ALIGNED_32BYTE_STACK_SECRET_9911";
   char buf[96];
@@ -283,12 +372,18 @@ KIWI_NOINLINE KIWI_OBF static uint32_t verify_secret_strings(void) {
   uint32_t c1 = crc32_buf((const uint8_t *)kStageTable[0], strlen(kStageTable[0]));
   uint32_t c2 = crc32_buf((const uint8_t *)kStageTable[1], strlen(kStageTable[1]));
   uint32_t c3 = crc32_buf((const uint8_t *)buf, strlen(buf));
-  uint32_t wacc = 0;
-  for (size_t i = 0; kWideSecret[i] != 0; ++i) {
-    wacc = (wacc * 33u) ^ kWideSecret[i];
+  uint32_t wacc = salt;
+  for (size_t i = 0; i < 22; ++i) {
+    size_t wi = (i + salt) % 22;
+    wacc = (wacc * 33u) ^ kWideSecret[wi];
   }
-  printf("str=%s|%s|%s|%s|%08x\n", tok, kStageTable[0], kStageTable[1], buf, wacc);
-  return c0 ^ c1 ^ c2 ^ c3 ^ wacc;
+  uint32_t dacc = salt;
+  for (size_t i = 0; i < 29; ++i) {
+    size_t di = (i + salt) % 29;
+    dacc = (dacc * 131u) ^ (uint8_t)kLoopDomain[di];
+  }
+  printf("str=%s|%s|%s|%s|%08x|%08x\n", tok, kStageTable[0], kStageTable[1], buf, wacc, dacc);
+  return c0 ^ c1 ^ c2 ^ c3 ^ wacc ^ dacc;
 }
 
 int main(void) {
@@ -310,12 +405,14 @@ int main(void) {
   uint64_t sm = state_machine_eval(0x1337C0DEu, 128);
   uint64_t fb = fib_iter_and_branch(40);
   uint32_t ex = excluded_mix(cc, (uint32_t)sm);
-  uint32_t sc = verify_secret_strings();
+  uint32_t sc = verify_secret_strings(cc & 7u);
+  uint32_t tc = eval_table_cipher(cc ^ ex, 4u);
+  uint64_t vm = vm_cipher_eval(sm ^ (uint64_t)tc, 16);
 
   PacketHeader hdr = {0x4B495749u, 0x2A4Cu, 4u, sm, {cc, ex, sc, (uint32_t)fb}};
   uint64_t pd = packet_digest(&hdr);
-  uint32_t cd = compare_dispatch(0x2A4Cu, 0xDEADBEEFu, 0x1122334455667788ULL) ^
-                compare_dispatch(0x1111u, 0x01020304u, 0x9988776655443322ULL);
+  uint32_t cd = compare_dispatch(0x2A4Cu, 0xDEADBEEFu, 0x1122334455667788ULL, -12) ^
+                compare_dispatch(0x1111u, 0x01020304u, 0x9988776655443322ULL, 25);
 
   uint32_t sw = 0;
   for (uint32_t i = 0; i < 70; ++i) {
@@ -336,6 +433,8 @@ int main(void) {
   printf("fib=%llu\n", (unsigned long long)fb);
   printf("ex=%08x\n", ex);
   printf("sc=%08x\n", sc);
+  printf("tc=%08x\n", tc);
+  printf("vm=%016llx\n", (unsigned long long)vm);
   printf("pd=%016llx\n", (unsigned long long)pd);
   printf("cd=%08x\n", cd);
   printf("sw=%08x\n", sw);

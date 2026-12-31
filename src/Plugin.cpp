@@ -2,6 +2,7 @@
 #include "kiwi_llvm/PassConfig.hpp"
 #include "kiwi_llvm/Passes.hpp"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
@@ -12,12 +13,13 @@
 #include "llvm/Passes/PassPlugin.h"
 #endif
 
+#include <algorithm>
 #include <optional>
 #include <random>
 #include <vector>
 
 #ifndef KIWI_LLVM_VERSION
-#define KIWI_LLVM_VERSION "v1.2.0"
+#define KIWI_LLVM_VERSION "v2.0.0"
 #endif
 
 using namespace llvm;
@@ -31,6 +33,27 @@ static void countIrSize(const Function &F, unsigned &Blocks, unsigned &Insts) {
     Insts += static_cast<unsigned>(BB.size());
   }
 }
+
+struct KiwiAntiInlinePass : public PassInfoMixin<KiwiAntiInlinePass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    if (parseBoolEnvFlag("KIWI_LLVM_ALLOW_INLINE", false)) {
+      return PreservedAnalyses::all();
+    }
+    PassConfig Cfg;
+    Cfg.scanModuleAnnotations(M);
+    bool Changed = false;
+    for (const Function *CF : Cfg.annotatedInclude) {
+      auto *F = const_cast<Function *>(CF);
+      if (!F || F->isDeclaration() || F->empty()) continue;
+      if (F->hasLocalLinkage() && !F->hasFnAttribute(Attribute::AlwaysInline) &&
+          !F->hasFnAttribute(Attribute::NoInline)) {
+        F->addFnAttr(Attribute::NoInline);
+        Changed = true;
+      }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
 
 struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
   std::optional<PassMask> OverrideMask;
@@ -56,6 +79,18 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
     PassStats Stats{};
     Stats.seed = Cfg.seed;
 
+    RuntimeKeyPool Pool{};
+    bool Modified = false;
+
+    auto anyPassEnabled = [&](auto MemberPtr) -> bool {
+      if (Cfg.passes.*MemberPtr) return true;
+      if (OverrideMask.has_value()) return false;
+      for (const auto &KV : Cfg.functionPassOverrides) {
+        if (KV.second.*MemberPtr) return true;
+      }
+      return false;
+    };
+
     std::vector<Function *> InitialFunctions;
     for (Function &F : M) {
       if (!F.isDeclaration() && !F.empty()) {
@@ -63,91 +98,143 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
       }
     }
 
-    bool Modified = false;
-    std::vector<RuntimeKeySlot> KeySlots;
     StringEncryptResult StrRes{};
-
-    bool AnyStrEnabled = Cfg.passes.str;
-    if (!OverrideMask.has_value() && !AnyStrEnabled) {
-      for (const auto &KV : Cfg.functionPassOverrides) {
-        if (KV.second.str) {
-          AnyStrEnabled = true;
-          break;
-        }
-      }
-    }
-
-    if (AnyStrEnabled) {
-      StrRes = runStringEncryption(M, Cfg, OverrideMask.has_value(), KeySlots, modRng);
+    if (anyPassEnabled(&PassMask::str)) {
+      StrRes = runStringEncryption(M, Cfg, OverrideMask.has_value(), Pool, modRng);
+      Stats.stringsPerLoad += StrRes.perLoadEncrypted;
       Stats.stringsStack += StrRes.stackEncrypted;
       Stats.stringsCtor += StrRes.ctorEncrypted;
       if (StrRes.total() > 0) Modified = true;
     }
 
-    Type *I64 = Type::getInt64Ty(M.getContext());
-    const uint64_t opaqueSeedInit = nextRand(modRng) | 1ULL;
-    const uint64_t opaqueSaltInit = nextRand(modRng) | 1ULL;
-    const uint64_t ibrKeyInit = nextRand(modRng) | 1ULL;
-    const uint64_t icallKeyInit = nextRand(modRng) | 1ULL;
-    const uint64_t constShareInit = nextRand(modRng) | 1ULL;
+    if (anyPassEnabled(&PassMask::data)) {
+      unsigned DataTables = runDataObfuscation(M, Cfg, OverrideMask.has_value(), Pool, modRng);
+      Stats.dataTablesObfuscated += DataTables;
+      if (DataTables > 0) Modified = true;
+    }
 
-    GlobalVariable *OpaqueSeedGV = nullptr;
-    GlobalVariable *OpaqueSaltGV = nullptr;
-    GlobalVariable *IbrKeyGV = nullptr;
-    GlobalVariable *IcallKeyGV = nullptr;
-    GlobalVariable *ConstShareGV = nullptr;
-
-    auto ensureGlobals = [&]() {
-      if (!OpaqueSeedGV) {
-        OpaqueSeedGV = getOrCreateRuntimeKeyGlobal(M, I64, opaqueSeedInit, "kw.llvm.opaque.seed",
-                                                   KeySlots, modRng);
-        OpaqueSaltGV = getOrCreateRuntimeKeyGlobal(M, I64, opaqueSaltInit, "kw.llvm.opaque.salt",
-                                                   KeySlots, modRng);
-        IbrKeyGV = getOrCreateRuntimeKeyGlobal(M, I64, ibrKeyInit, "kw.llvm.ibr.key", KeySlots,
-                                               modRng);
-        IcallKeyGV = getOrCreateRuntimeKeyGlobal(M, I64, icallKeyInit, "kw.llvm.icall.key",
-                                                 KeySlots, modRng);
-        ConstShareGV = getOrCreateRuntimeKeyGlobal(M, I64, constShareInit, "kw.llvm.const.share",
-                                                   KeySlots, modRng);
+    VmResult VmRes{};
+    if (anyPassEnabled(&PassMask::vm)) {
+      VmRes = runVirtualization(M, Cfg, OverrideMask.has_value(), InitialFunctions, Pool, modRng);
+      Stats.functionsVirtualized += VmRes.functionsVirtualized;
+      if (VmRes.functionsVirtualized > 0) {
+        Stats.functionsObfuscated += VmRes.functionsVirtualized;
+        Modified = true;
       }
-    };
+    }
+
+    MergeResult MergeRes{};
+    if (anyPassEnabled(&PassMask::merge)) {
+      std::vector<Function *> LiveForMerge;
+      for (Function &F : M) {
+        if (!F.isDeclaration() && !F.empty()) {
+          LiveForMerge.push_back(&F);
+        }
+      }
+      MergeRes = runFunctionMerge(M, Cfg, OverrideMask.has_value(), LiveForMerge, Pool, modRng);
+      Stats.functionsMerged += MergeRes.functionsMerged;
+      if (MergeRes.functionsMerged > 0) {
+        Modified = true;
+      }
+    }
+
+    SmallPtrSet<Function *, 32> SpecialGenerated;
+    if (Pool.InitFn) SpecialGenerated.insert(Pool.InitFn);
+    for (Function *HF : StrRes.decryptHelpers) SpecialGenerated.insert(HF);
+    for (Function *VF : VmRes.vmInterpreters) SpecialGenerated.insert(VF);
+    for (Function *MF : MergeRes.mergedSuperFunctions) SpecialGenerated.insert(MF);
 
     struct TargetEntry {
       Function *Fn;
       PassMask Active;
       bool Modified;
+      bool AllowPoolKeys;
+      bool IsVmInterp;
     };
 
     std::vector<TargetEntry> Eligible;
     std::vector<Function *> IndirectCallTargets;
 
-    for (Function *FPtr : InitialFunctions) {
-      Function &F = *FPtr;
+    for (Function &F : M) {
+      if (F.isDeclaration() || F.empty()) continue;
+      if (SpecialGenerated.count(&F)) continue;
       ++Stats.functionsVisited;
 
       if (!Cfg.shouldObfuscateFunction(F)) continue;
       PassMask Active = OverrideMask.has_value() ? *OverrideMask : Cfg.effectivePassesFor(F);
+      Active.str = false;
+      Active.data = false;
+      Active.merge = false;
+      Active.vm = false;
       if (!Active.anyFunctionPass()) continue;
 
-      ensureGlobals();
+      if (Active.bcf || Active.cff || Active.ibr || Active.icall || Active.antidecomp ||
+          Active.gep || Active.cmp || Active.constBlind || Active.mba) {
+        ensureRuntimeKeyPool(M, Pool, modRng);
+      }
+
       countIrSize(F, Stats.blocksBefore, Stats.instsBefore);
-      Eligible.push_back({&F, Active, false});
+      Eligible.push_back({&F, Active, false, true, false});
       if (Active.icall) {
         IndirectCallTargets.push_back(&F);
       }
     }
 
+    for (Function *MF : MergeRes.mergedSuperFunctions) {
+      PassMask SuperMask = OverrideMask.has_value() ? *OverrideMask : Cfg.passes;
+      SuperMask.str = false;
+      SuperMask.data = false;
+      SuperMask.merge = false;
+      SuperMask.vm = false;
+      if (SuperMask.anyFunctionPass()) {
+        ensureRuntimeKeyPool(M, Pool, modRng);
+        countIrSize(*MF, Stats.blocksBefore, Stats.instsBefore);
+        Eligible.push_back({MF, SuperMask, true, true, false});
+        if (SuperMask.icall) {
+          IndirectCallTargets.push_back(MF);
+        }
+      } else {
+        MF->addFnAttr("kiwi.obfuscated");
+        ++Stats.functionsObfuscated;
+      }
+    }
+
+    for (Function *VF : VmRes.vmInterpreters) {
+      PassMask VmMask{};
+      VmMask.split = false;
+      VmMask.str = false;
+      VmMask.data = false;
+      VmMask.merge = false;
+      VmMask.vm = false;
+      VmMask.antidecomp = false;
+      VmMask.cff = false;
+      VmMask.ibr = false;
+      VmMask.icall = false;
+      VmMask.cmp = false;
+      VmMask.bcf = true;
+      VmMask.gep = true;
+      VmMask.constBlind = true;
+      VmMask.mba = true;
+      ensureRuntimeKeyPool(M, Pool, modRng);
+      countIrSize(*VF, Stats.blocksBefore, Stats.instsBefore);
+      Eligible.push_back({VF, VmMask, true, true, true});
+    }
+
     if (!OverrideMask.has_value() && !StrRes.decryptHelpers.empty()) {
       PassMask HelperMask = Cfg.passes;
       HelperMask.str = false;
+      HelperMask.data = false;
+      HelperMask.merge = false;
+      HelperMask.vm = false;
+      HelperMask.antidecomp = false;
       HelperMask.icall = false;
       HelperMask.ibr = false;
       HelperMask.gep = false;
       if (HelperMask.anyFunctionPass()) {
-        ensureGlobals();
+        ensureRuntimeKeyPool(M, Pool, modRng);
         for (Function *HF : StrRes.decryptHelpers) {
           countIrSize(*HF, Stats.blocksBefore, Stats.instsBefore);
-          Eligible.push_back({HF, HelperMask, false});
+          Eligible.push_back({HF, HelperMask, false, true, false});
         }
       } else {
         for (Function *HF : StrRes.decryptHelpers) {
@@ -165,8 +252,18 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
       const PassMask &Active = Entry.Active;
       std::mt19937_64 funcRng(splitmix64(Cfg.seed ^ fnv1a64(F.getName())));
 
+      if (Entry.IsVmInterp) {
+        if (Active.bcf) {
+          unsigned VmBcfProb = std::max(25u, std::min(Cfg.bcfProb, 45u));
+          unsigned Added = runBogusControlFlow(F, M, Pool, true, VmBcfProb, 0, 2, funcRng, true);
+          Stats.bcfBlocksAdded += Added;
+          if (Added > 0) Entry.Modified = true;
+        }
+        continue;
+      }
+
       bool CfgPrepModified = false;
-      bool CfgSafe = (Active.split || Active.bcf || Active.cff || Active.ibr) &&
+      bool CfgSafe = (Active.split || Active.antidecomp || Active.bcf || Active.cff || Active.ibr) &&
                      prepareAndValidateForCFG(F, CfgPrepModified);
       if (CfgPrepModified) {
         Entry.Modified = true;
@@ -179,32 +276,40 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
           Stats.blocksSplit += Splits;
           if (Splits > 0) Entry.Modified = true;
         }
+        if (Active.antidecomp) {
+          unsigned Anti = runAntiDecompiler(F, M, Pool, Entry.AllowPoolKeys, funcRng);
+          Stats.antiDecompApplied += Anti;
+          if (Anti > 0) Entry.Modified = true;
+        }
         if (Active.bcf) {
-          unsigned Added = runBogusControlFlow(F, M, OpaqueSeedGV, OpaqueSaltGV, Cfg.bcfProb,
-                                               Cfg.bcfMaxLoopDepth, funcRng);
+          unsigned Added = runBogusControlFlow(F, M, Pool, Entry.AllowPoolKeys, Cfg.bcfProb,
+                                               Cfg.bcfCloneProb, Cfg.bcfMaxLoopDepth, funcRng);
           Stats.bcfBlocksAdded += Added;
           if (Added > 0) Entry.Modified = true;
         }
         if (Active.cff) {
-          if (runControlFlowFlattening(F, M, OpaqueSeedGV, OpaqueSaltGV, Cfg.cffDecoyStates,
+          if (runControlFlowFlattening(F, M, Pool, Entry.AllowPoolKeys, Cfg.cffDecoyStates,
                                        funcRng)) {
             ++Stats.functionsFlattened;
             Entry.Modified = true;
           }
         }
         if (Active.ibr) {
-          unsigned Converted = runIndirectBranching(F, M, IbrKeyGV, ibrKeyInit, funcRng);
+          unsigned Converted = runIndirectBranching(F, M, Pool, funcRng);
           Stats.indirectBranches += Converted;
           if (Converted > 0) Entry.Modified = true;
         }
+      } else if (Active.antidecomp) {
+        unsigned Anti = runAntiDecompiler(F, M, Pool, Entry.AllowPoolKeys, funcRng);
+        Stats.antiDecompApplied += Anti;
+        if (Anti > 0) Entry.Modified = true;
       }
     }
 
     if (!IndirectCallTargets.empty()) {
-      ensureGlobals();
+      ensureRuntimeKeyPool(M, Pool, modRng);
       SmallPtrSet<Function *, 32> IcallModified;
-      unsigned Rewritten = runIndirectCalls(M, IndirectCallTargets, IcallKeyGV, icallKeyInit,
-                                            IcallModified, modRng);
+      unsigned Rewritten = runIndirectCalls(M, IndirectCallTargets, Pool, IcallModified, modRng);
       Stats.indirectCalls += Rewritten;
       for (TargetEntry &Entry : Eligible) {
         if (IcallModified.count(Entry.Fn)) {
@@ -220,28 +325,29 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
           splitmix64(Cfg.seed ^ fnv1a64(F.getName()) ^ 0xD1B54A32D192ED03ULL));
 
       if (Active.gep && Cfg.maxGepSites > 0) {
-        unsigned Geps = runGepObfuscation(F, M, ConstShareGV, constShareInit, Cfg.maxGepSites,
-                                          funcRng);
+        unsigned Geps = runGepObfuscation(F, M, Pool, Cfg.maxGepSites, funcRng);
         Stats.gepsObfuscated += Geps;
         if (Geps > 0) Entry.Modified = true;
       }
 
       if (Active.cmp && Cfg.maxCmpSites > 0) {
-        unsigned Cmps = runCompareObfuscation(F, M, OpaqueSeedGV, OpaqueSaltGV, ConstShareGV,
-                                              constShareInit, Cfg.maxCmpSites, funcRng);
+        unsigned Cmps =
+            runCompareObfuscation(F, M, Pool, Entry.AllowPoolKeys, Cfg.maxCmpSites, funcRng);
         Stats.cmpsObfuscated += Cmps;
         if (Cmps > 0) Entry.Modified = true;
       }
 
       if (Active.constBlind && Cfg.maxConstSites > 0) {
-        unsigned Blinded = runConstantBlinding(F, M, ConstShareGV, constShareInit,
-                                               Cfg.maxConstSites, funcRng);
+        unsigned Blinded = runConstantBlinding(F, M, Pool, Cfg.maxConstSites, funcRng);
         Stats.constantsBlinded += Blinded;
         if (Blinded > 0) Entry.Modified = true;
       }
 
       if (Active.mba && Cfg.mbaDensity > 0) {
-        unsigned Subs = runMbaSubstitution(F, M, Cfg.mbaDensity, Cfg.mbaDepth, funcRng);
+        unsigned MbaDens = Entry.IsVmInterp ? std::min(Cfg.mbaDensity, 55u) : Cfg.mbaDensity;
+        unsigned MbaDep = Entry.IsVmInterp ? 1u : Cfg.mbaDepth;
+        unsigned Subs =
+            runMbaSubstitution(F, M, MbaDens, MbaDep, funcRng, &Pool, Entry.AllowPoolKeys);
         Stats.mbaSubstitutions += Subs;
         if (Subs > 0) Entry.Modified = true;
       }
@@ -255,9 +361,73 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
       }
     }
 
-    if (!KeySlots.empty()) {
-      emitRuntimeKeyInit(M, KeySlots, modRng);
-      Modified = true;
+    if (Pool.PoolGV) {
+      if (!Pool.Used) {
+        if (Pool.InitFn && Pool.InitFn->use_empty()) {
+          Pool.InitFn->eraseFromParent();
+          Pool.InitFn = nullptr;
+        }
+        if (Pool.PoolGV && Pool.PoolGV->use_empty()) {
+          Pool.PoolGV->eraseFromParent();
+          Pool.PoolGV = nullptr;
+        }
+        if (Pool.OnceGV && Pool.OnceGV->use_empty()) {
+          Pool.OnceGV->eraseFromParent();
+          Pool.OnceGV = nullptr;
+        }
+        if (Pool.SeedTableGV && Pool.SeedTableGV->use_empty()) {
+          Pool.SeedTableGV->eraseFromParent();
+          Pool.SeedTableGV = nullptr;
+        }
+      } else {
+        if (Pool.InitFn && !OverrideMask.has_value()) {
+          Function &KdfFn = *Pool.InitFn;
+          std::mt19937_64 kdfRng(splitmix64(Cfg.seed ^ 0x4B44465F4F4246ULL));
+          bool KdfPrep = false;
+          if (prepareAndValidateForCFG(KdfFn, KdfPrep)) {
+            if (Cfg.passes.split) {
+              Stats.blocksSplit += runBasicBlockSplitting(KdfFn, 2, kdfRng);
+            }
+            if (Cfg.passes.bcf) {
+              Stats.bcfBlocksAdded +=
+                  runBogusControlFlow(KdfFn, M, Pool, false, std::min(Cfg.bcfProb, 45u), 0, 0,
+                                      kdfRng);
+            }
+            if (Cfg.passes.cff) {
+              if (runControlFlowFlattening(KdfFn, M, Pool, false,
+                                           std::min(Cfg.cffDecoyStates, 2u), kdfRng)) {
+                ++Stats.functionsFlattened;
+              }
+            }
+          }
+          if (Cfg.passes.cmp && Cfg.maxCmpSites > 0) {
+            Stats.cmpsObfuscated += runCompareObfuscation(KdfFn, M, Pool, false, 32, kdfRng);
+          }
+          if (Cfg.passes.mba && Cfg.mbaDensity > 0) {
+            Stats.mbaSubstitutions +=
+                runMbaSubstitution(KdfFn, M, std::min(Cfg.mbaDensity, 60u), 1, kdfRng, &Pool,
+                                   false);
+          }
+          KdfFn.addFnAttr("kiwi.obfuscated");
+        } else if (Pool.InitFn) {
+          Pool.InitFn->addFnAttr("kiwi.obfuscated");
+        }
+
+        if (Cfg.lazyInit) {
+          SmallPtrSet<Function *, 32> Readers;
+          collectKeyPoolReaderFunctions(Pool, Readers);
+          if (Readers.empty()) {
+            attachCtorPoolInit(M, Pool);
+          } else {
+            for (Function *ReaderFn : Readers) {
+              injectLazyPoolInit(*ReaderFn, Pool);
+            }
+          }
+        } else {
+          attachCtorPoolInit(M, Pool);
+        }
+        Modified = true;
+      }
     }
 
     if (Modified && !ExplicitNamed && !OverrideMask.has_value()) {
@@ -286,6 +456,22 @@ static bool registerNamedPass(StringRef Name, ModulePassManager &MPM) {
   }
   if (Name == "kiwi-str") {
     MPM.addPass(KiwiLlvmModulePass(parsePassList("str")));
+    return true;
+  }
+  if (Name == "kiwi-data") {
+    MPM.addPass(KiwiLlvmModulePass(parsePassList("data")));
+    return true;
+  }
+  if (Name == "kiwi-merge") {
+    MPM.addPass(KiwiLlvmModulePass(parsePassList("merge")));
+    return true;
+  }
+  if (Name == "kiwi-vm") {
+    MPM.addPass(KiwiLlvmModulePass(parsePassList("vm")));
+    return true;
+  }
+  if (Name == "kiwi-antidecomp") {
+    MPM.addPass(KiwiLlvmModulePass(parsePassList("antidecomp")));
     return true;
   }
   if (Name == "kiwi-bcf") {
@@ -341,6 +527,13 @@ extern "C" KIWI_PLUGIN_EXPORT ::llvm::PassPluginLibraryInfo llvmGetPassPluginInf
                 [](StringRef Name, ModulePassManager &MPM,
                    ArrayRef<PassBuilder::PipelineElement>) {
                   return registerNamedPass(Name, MPM);
+                });
+
+            PB.registerPipelineStartEPCallback(
+                [](ModulePassManager &MPM, OptimizationLevel Level) {
+                  bool IsO0 = (Level == OptimizationLevel::O0);
+                  if (IsO0 && shouldSkipO0()) return;
+                  MPM.addPass(KiwiAntiInlinePass());
                 });
 
 #if LLVM_VERSION_MAJOR >= 20

@@ -13,14 +13,13 @@ using namespace llvm;
 
 namespace kiwi_llvm {
 
-unsigned runGepObfuscation(Function &F, Module &M, GlobalVariable *ConstShareGV,
-                           uint64_t ShareInit64, unsigned maxSites, std::mt19937_64 &rng) {
+unsigned runGepObfuscation(Function &F, Module &M, RuntimeKeyPool &Pool, unsigned maxSites,
+                           std::mt19937_64 &rng) {
   if (maxSites == 0) return 0;
 
   const DataLayout &DL = M.getDataLayout();
   LLVMContext &Ctx = F.getContext();
   Type *I8 = Type::getInt8Ty(Ctx);
-  Type *I64 = Type::getInt64Ty(Ctx);
 
   struct GepSite {
     GetElementPtrInst *Gep;
@@ -37,6 +36,7 @@ unsigned runGepObfuscation(Function &F, Module &M, GlobalVariable *ConstShareGV,
       if (!GEP || GEP->getType()->isVectorTy()) continue;
       Value *BasePtr = GEP->getPointerOperand();
       if (BasePtr->getType()->isVectorTy()) continue;
+      if (BasePtr == Pool.PoolGV || BasePtr == Pool.SeedTableGV) continue;
 
       unsigned IdxBits = DL.getIndexTypeSizeInBits(BasePtr->getType());
       if (IdxBits != 32 && IdxBits != 64) continue;
@@ -71,10 +71,10 @@ unsigned runGepObfuscation(Function &F, Module &M, GlobalVariable *ConstShareGV,
     Type *IdxTy = IntegerType::get(Ctx, S.IndexBits);
     uint64_t Mask = (S.IndexBits == 32) ? 0xFFFFFFFFULL : 0xFFFFFFFFFFFFFFFFULL;
     uint64_t RawOff = static_cast<uint64_t>(S.ByteOffset) & Mask;
-    uint64_t ShareNum = ShareInit64 & Mask;
+    unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+    uint64_t ShareNum = Pool.Values[PoolSlot] & Mask;
 
-    LoadInst *RawShare = B.CreateLoad(I64, ConstShareGV, true, "kw.gep.sh");
-    Value *BarShare64 = insertOpaqueBarrier(B, M, RawShare, "kw.gep.bar");
+    Value *BarShare64 = loadKeyPoolSlot(B, M, Pool, PoolSlot, "kw.gep.kp");
     Value *ShareVal = (S.IndexBits == 32) ? B.CreateTrunc(BarShare64, IdxTy, "kw.gep.s32")
                                           : BarShare64;
 

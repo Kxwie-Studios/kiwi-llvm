@@ -11,8 +11,8 @@ using namespace llvm;
 
 namespace kiwi_llvm {
 
-unsigned runConstantBlinding(Function &F, Module &M, GlobalVariable *ConstShareGV,
-                             uint64_t ShareInit64, unsigned maxSites, std::mt19937_64 &rng) {
+unsigned runConstantBlinding(Function &F, Module &M, RuntimeKeyPool &Pool, unsigned maxSites,
+                             std::mt19937_64 &rng) {
   if (maxSites == 0) return 0;
 
   struct Site {
@@ -24,14 +24,20 @@ unsigned runConstantBlinding(Function &F, Module &M, GlobalVariable *ConstShareG
   std::vector<Site> userSites;
   std::vector<Site> obfSites;
 
-  auto considerOperand = [&](Instruction &I, unsigned idx, bool isObf) {
+  auto considerOperand = [&](Instruction &I, unsigned idx, bool isObf, bool isShiftAmt) {
     auto *CI = dyn_cast<ConstantInt>(I.getOperand(idx));
     if (!CI) return;
     Type *Ty = CI->getType();
-    if (!Ty->isIntegerTy(16) && !Ty->isIntegerTy(32) && !Ty->isIntegerTy(64)) return;
-    if (CI->isZero() || CI->isOne() || CI->isAllOnesValue() || CI->isMinusOne()) return;
+    if (!Ty->isIntegerTy(8) && !Ty->isIntegerTy(16) && !Ty->isIntegerTy(32) && !Ty->isIntegerTy(64))
+      return;
     uint64_t val = CI->getZExtValue();
-    if (val < 16ULL) return;
+    if (isShiftAmt) {
+      unsigned Bits = Ty->getIntegerBitWidth();
+      if (val < 1ULL || val >= Bits) return;
+    } else {
+      if (CI->isZero() || CI->isOne() || CI->isAllOnesValue() || CI->isMinusOne()) return;
+      if (val < 2ULL) return;
+    }
     if (isObf) {
       obfSites.push_back({&I, idx, CI});
     } else {
@@ -48,21 +54,24 @@ unsigned runConstantBlinding(Function &F, Module &M, GlobalVariable *ConstShareG
         if (Op == Instruction::Add || Op == Instruction::Sub || Op == Instruction::Xor ||
             Op == Instruction::And || Op == Instruction::Or || Op == Instruction::Mul) {
           for (unsigned idx = 0; idx < I.getNumOperands(); ++idx) {
-            considerOperand(I, idx, isObf);
+            considerOperand(I, idx, isObf, false);
           }
+        } else if (Op == Instruction::Shl || Op == Instruction::LShr || Op == Instruction::AShr) {
+          considerOperand(I, 0, isObf, false);
+          considerOperand(I, 1, isObf, true);
         }
       } else if (isa<ICmpInst>(&I)) {
         for (unsigned idx = 0; idx < I.getNumOperands(); ++idx) {
-          considerOperand(I, idx, isObf);
+          considerOperand(I, idx, isObf, false);
         }
       } else if (isa<SelectInst>(&I)) {
-        considerOperand(I, 1, isObf);
-        considerOperand(I, 2, isObf);
+        considerOperand(I, 1, isObf, false);
+        considerOperand(I, 2, isObf, false);
       } else if (isa<StoreInst>(&I)) {
-        considerOperand(I, 0, isObf);
+        considerOperand(I, 0, isObf, false);
       } else if (auto *RI = dyn_cast<ReturnInst>(&I)) {
         if (RI->getReturnValue()) {
-          considerOperand(I, 0, isObf);
+          considerOperand(I, 0, isObf, false);
         }
       } else if (auto *CI = dyn_cast<CallInst>(&I)) {
         if (CI->isInlineAsm()) continue;
@@ -72,7 +81,7 @@ unsigned runConstantBlinding(Function &F, Module &M, GlobalVariable *ConstShareG
         }
         for (unsigned idx = 0; idx < CI->arg_size(); ++idx) {
           if (CI->paramHasAttr(idx, Attribute::ImmArg)) continue;
-          considerOperand(I, idx, isObf);
+          considerOperand(I, idx, isObf, false);
         }
       }
     }
@@ -89,19 +98,17 @@ unsigned runConstantBlinding(Function &F, Module &M, GlobalVariable *ConstShareG
     worklist.push_back(S);
   }
 
-  Type *I64 = Type::getInt64Ty(F.getContext());
-
   for (const Site &S : worklist) {
     IRBuilder<> B(S.Inst);
     Type *Ty = S.CI->getType();
     unsigned Bits = Ty->getIntegerBitWidth();
 
-    LoadInst *RawShare = B.CreateLoad(I64, ConstShareGV, true, "kw.cb.sh");
-    Value *BarShare64 = insertOpaqueBarrier(B, M, RawShare, "kw.cb.bar");
+    unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+    Value *BarShare64 = loadKeyPoolSlot(B, M, Pool, PoolSlot, "kw.cb.kp");
     Value *ShareVal = (Bits == 64) ? BarShare64 : B.CreateTrunc(BarShare64, Ty, "kw.cb.st");
 
     uint64_t mask = (Bits == 64) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << Bits) - 1ULL);
-    uint64_t shareNum = ShareInit64 & mask;
+    uint64_t shareNum = Pool.Values[PoolSlot] & mask;
     uint64_t cVal = S.CI->getZExtValue() & mask;
     uint64_t siteSalt = (nextRand(rng) | 1ULL) & mask;
     unsigned variant = static_cast<unsigned>(nextRand(rng) % 4u);

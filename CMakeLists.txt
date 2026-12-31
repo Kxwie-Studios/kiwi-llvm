@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(KiwiLlvmPass VERSION 1.2.0 LANGUAGES C CXX)
+project(KiwiLlvmPass VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,6 +24,10 @@ set(KIWI_LLVM_SOURCES
   src/Plugin.cpp
   src/passes/BasicBlockSplitPass.cpp
   src/passes/StringEncryptionPass.cpp
+  src/passes/DataObfuscationPass.cpp
+  src/passes/FunctionMergePass.cpp
+  src/passes/AntiDecompilerPass.cpp
+  src/passes/VirtualizationPass.cpp
   src/passes/BogusControlFlowPass.cpp
   src/passes/ControlFlowFlatteningPass.cpp
   src/passes/IndirectBranchPass.cpp

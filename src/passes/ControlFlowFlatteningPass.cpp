@@ -2,21 +2,85 @@
 #include "kiwi_llvm/ObfUtils.hpp"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/Support/Alignment.h"
 #include "llvm/Transforms/Utils/Local.h"
 
+#include <algorithm>
 #include <vector>
 
 using namespace llvm;
 
 namespace kiwi_llvm {
 
-bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeedGV,
-                              GlobalVariable *OpaqueSaltGV, unsigned decoyStates,
-                              std::mt19937_64 &rng) {
-  if (F.size() <= 2) return false;
+namespace {
+
+static uint32_t modInv32(uint32_t oddVal) {
+  return static_cast<uint32_t>(modInv64(oddVal));
+}
+
+static void encodeSpillAlloca(AllocaInst *Slot, Module &M, RuntimeKeyPool &Pool,
+                              bool AllowPoolKeys, std::mt19937_64 &rng) {
+  Type *Ty = Slot->getAllocatedType();
+  if (!Ty->isIntegerTy()) return;
+  unsigned Bits = Ty->getIntegerBitWidth();
+  if (Bits != 8 && Bits != 16 && Bits != 32 && Bits != 64) return;
+
+  SmallVector<LoadInst *, 16> Loads;
+  SmallVector<StoreInst *, 16> Stores;
+  for (User *U : Slot->users()) {
+    if (auto *LI = dyn_cast<LoadInst>(U)) {
+      if (LI->getPointerOperand() != Slot || LI->getType() != Ty) return;
+      Loads.push_back(LI);
+    } else if (auto *SI = dyn_cast<StoreInst>(U)) {
+      if (SI->getPointerOperand() != Slot || SI->getValueOperand()->getType() != Ty) return;
+      Stores.push_back(SI);
+    } else {
+      return;
+    }
+  }
+  if (Loads.empty() || Stores.empty()) return;
+
+  uint64_t Mask = (Bits == 64) ? ~0ULL : ((1ULL << Bits) - 1ULL);
+  uint64_t Salt = (nextRand(rng) | 1ULL) & Mask;
+  unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+
+  auto buildKey = [&](IRBuilder<> &B) -> Value * {
+    if (AllowPoolKeys) {
+      Value *K64 = loadKeyPoolSlot(B, M, Pool, PoolSlot, "kw.sp.k");
+      Value *KT = (Bits == 64) ? K64 : B.CreateTrunc(K64, Ty, "kw.sp.kt");
+      return B.CreateXor(KT, ConstantInt::get(Ty, Salt), "kw.sp.key");
+    }
+    return insertOpaqueBarrier(B, M, ConstantInt::get(Ty, Salt), "kw.sp.key");
+  };
+
+  for (StoreInst *SI : Stores) {
+    IRBuilder<> B(SI);
+    Value *Key = buildKey(B);
+    Value *Enc = B.CreateXor(SI->getValueOperand(), Key, "kw.sp.enc");
+    SI->setOperand(0, Enc);
+  }
+
+  for (LoadInst *LI : Loads) {
+    Instruction *NextI = LI->getNextNode();
+    if (!NextI) continue;
+    IRBuilder<> B(NextI);
+    Value *Key = buildKey(B);
+    Value *Dec = B.CreateXor(LI, Key, "kw.sp.dec");
+    LI->replaceAllUsesWith(Dec);
+    cast<Instruction>(Dec)->setOperand(0, LI);
+  }
+}
+
+}
+
+bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool AllowPoolKeys,
+                              unsigned decoyStates, std::mt19937_64 &rng) {
+  if (F.size() <= 1) return false;
 
   BasicBlock *Entry = &F.getEntryBlock();
 
@@ -60,6 +124,8 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
     Entry->splitBasicBlock(EntrySplit, "kw.cff.entrybody");
   }
 
+  std::vector<AllocaInst *> demotedAllocas;
+
   std::vector<PHINode *> phis;
   for (BasicBlock &BB : F) {
     for (Instruction &I : BB) {
@@ -69,7 +135,9 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
     }
   }
   for (PHINode *PN : phis) {
-    DemotePHIToStack(PN);
+    if (AllocaInst *A = DemotePHIToStack(PN)) {
+      demotedAllocas.push_back(A);
+    }
   }
 
   std::vector<Instruction *> crossBlockRegs;
@@ -95,7 +163,20 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
     }
   }
   for (Instruction *Reg : crossBlockRegs) {
-    DemoteRegToStack(*Reg, false);
+    if (AllocaInst *A = DemoteRegToStack(*Reg, false)) {
+      demotedAllocas.push_back(A);
+    }
+  }
+
+  std::vector<AllocaInst *> decodableIntSpills;
+  for (AllocaInst *A : demotedAllocas) {
+    if (A->getAllocatedType()->isIntegerTy()) {
+      unsigned W = A->getAllocatedType()->getIntegerBitWidth();
+      if (W == 8 || W == 16 || W == 32 || W == 64) {
+        encodeSpillAlloca(A, M, Pool, AllowPoolKeys, rng);
+        decodableIntSpills.push_back(A);
+      }
+    }
   }
 
   std::vector<BasicBlock *> origBBs;
@@ -104,97 +185,258 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
     origBBs.push_back(&BB);
   }
 
-  DenseMap<BasicBlock *, uint32_t> stateMap;
-  stateMap.reserve(static_cast<unsigned>(origBBs.size()));
-
-  std::vector<uint32_t> stateIds;
-  stateIds.reserve(origBBs.size() + decoyStates);
-
-  auto allocUniqueStateId = [&]() -> uint32_t {
-    uint32_t cand = 0;
-    bool unique = false;
-    while (!unique) {
-      cand = static_cast<uint32_t>(nextRand(rng) | 1u);
-      unique = (cand != 0);
-      for (uint32_t existing : stateIds) {
-        if (existing == cand) {
-          unique = false;
-          break;
-        }
-      }
-    }
-    stateIds.push_back(cand);
-    return cand;
-  };
-
-  for (BasicBlock *BB : origBBs) {
-    stateMap[BB] = allocUniqueStateId();
-  }
-
   LLVMContext &Ctx = F.getContext();
   IntegerType *I32 = Type::getInt32Ty(Ctx);
   IntegerType *I64 = Type::getInt64Ty(Ctx);
 
-  const unsigned DispatchRot = 1u + static_cast<unsigned>(nextRand(rng) % 31u);
-  const uint32_t DispatchMaskConst = static_cast<uint32_t>(nextRand(rng) | 1u);
-
   IRBuilder<> EntryB(Entry, Entry->getFirstInsertionPt());
   AllocaInst *StateVar = EntryB.CreateAlloca(I32, nullptr, "kw.cff.state");
-  AllocaInst *KeyVar = EntryB.CreateAlloca(I32, nullptr, "kw.cff.key");
+  AllocaInst *ShadowSlot = EntryB.CreateAlloca(I64, nullptr, "kw.cff.shadow");
 
-  BasicBlock *LoopEntry = BasicBlock::Create(Ctx, "kw.cff.dispatch", &F, origBBs.front());
-  BasicBlock *LoopEnd = BasicBlock::Create(Ctx, "kw.cff.latch", &F);
-  BasicBlock *DefaultBB = BasicBlock::Create(Ctx, "kw.cff.default", &F);
-  BranchInst::Create(LoopEntry, DefaultBB);
-  BranchInst::Create(LoopEntry, LoopEnd);
+  std::vector<BasicBlock *> decoyBBs;
+  decoyBBs.reserve(decoyStates);
+  for (unsigned d = 0; d < decoyStates; ++d) {
+    decoyBBs.push_back(BasicBlock::Create(Ctx, "kw.cff.decoy", &F));
+  }
 
-  auto emitEncryptedStateStore = [&](IRBuilder<> &B, Value *TargetId, Value *ActiveKey) {
-    Value *Mask = B.CreateXor(createRotl32(B, ActiveKey, DispatchRot),
-                              ConstantInt::get(I32, DispatchMaskConst), "kw.cff.mask");
-    Value *Xored = B.CreateXor(TargetId, Mask, "kw.cff.sx");
-    Value *EncState = B.CreateAdd(Xored, ActiveKey, "kw.cff.enc");
-    B.CreateStore(EncState, StateVar, true);
+  std::vector<BasicBlock *> allBlocks;
+  allBlocks.reserve(origBBs.size() + decoyBBs.size());
+  for (BasicBlock *BB : origBBs) allBlocks.push_back(BB);
+  for (BasicBlock *DBB : decoyBBs) allBlocks.push_back(DBB);
+
+  const uint32_t TotalSlots = static_cast<uint32_t>(allBlocks.size());
+  std::vector<uint32_t> slotOrder(TotalSlots);
+  for (uint32_t i = 0; i < TotalSlots; ++i) slotOrder[i] = i;
+  for (uint32_t i = TotalSlots - 1; i > 0; --i) {
+    uint32_t j = static_cast<uint32_t>(nextRand(rng) % (i + 1));
+    std::swap(slotOrder[i], slotOrder[j]);
+  }
+
+  const unsigned StatePoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+  const uint32_t PoolKey32 =
+      AllowPoolKeys ? static_cast<uint32_t>(Pool.Values[StatePoolSlot]) : 0u;
+  const uint32_t StateMul = static_cast<uint32_t>(nextRand(rng) | 1u);
+  const uint32_t StateInv = modInv32(StateMul);
+  const uint32_t StateOff = static_cast<uint32_t>(nextRand(rng) | 1u);
+
+  DenseMap<BasicBlock *, uint32_t> stateIdMap;
+  stateIdMap.reserve(TotalSlots);
+  std::vector<BasicBlock *> blockAtSlot(TotalSlots, nullptr);
+
+  for (uint32_t i = 0; i < TotalSlots; ++i) {
+    uint32_t Slot = slotOrder[i];
+    blockAtSlot[Slot] = allBlocks[i];
+    uint32_t StateId = (Slot * StateMul + StateOff) ^ PoolKey32;
+    stateIdMap[allBlocks[i]] = StateId;
+  }
+
+  bool UseIbrHubs = supportsBlockAddressTable(M, F) && TotalSlots >= 2;
+  unsigned NumHubs = (TotalSlots >= 4) ? (2u + static_cast<unsigned>(nextRand(rng) % 2u)) : 2u;
+
+  std::vector<BasicBlock *> Hubs;
+  Hubs.reserve(NumHubs);
+  BasicBlock *DefaultTrapBB = nullptr;
+  if (!UseIbrHubs) {
+    DefaultTrapBB = BasicBlock::Create(Ctx, "kw.cff.default", &F);
+    new UnreachableInst(Ctx, DefaultTrapBB);
+  }
+
+  Value *Zero64 = ConstantInt::get(I64, 0);
+
+  for (unsigned h = 0; h < NumHubs; ++h) {
+    BasicBlock *Hub = BasicBlock::Create(Ctx, "kw.cff.dispatch", &F, origBBs.front());
+    Hubs.push_back(Hub);
+
+    IRBuilder<> DB(Hub);
+    LoadInst *RawState = DB.CreateLoad(I32, StateVar, true, "kw.cff.cur");
+    Value *CurState = insertOpaqueBarrier(DB, M, RawState, "kw.cff.cbar");
+
+    Value *Unmasked = CurState;
+    if (AllowPoolKeys) {
+      Value *K64 = loadKeyPoolSlot(DB, M, Pool, StatePoolSlot, "kw.cff.kp");
+      Value *K32 = DB.CreateTrunc(K64, I32, "kw.cff.k32");
+      Value *OrV = DB.CreateOr(CurState, K32, "kw.cff.mo");
+      Value *AndV = DB.CreateAnd(CurState, K32, "kw.cff.ma");
+      Unmasked = DB.CreateSub(OrV, AndV, "kw.cff.um");
+    }
+
+    Value *SlotIdx = DB.CreateMul(DB.CreateSub(Unmasked, ConstantInt::get(I32, StateOff),
+                                               "kw.cff.sub"),
+                                  ConstantInt::get(I32, StateInv), "kw.cff.slot");
+
+    if (UseIbrHubs) {
+      uint32_t HubPermP = static_cast<uint32_t>(pickCoprime(TotalSlots, rng));
+      uint32_t HubPermOff = static_cast<uint32_t>(nextRand(rng) % TotalSlots);
+
+      Type *PtrTy = BlockAddress::get(&F, blockAtSlot[0])->getType();
+      std::vector<Constant *> TableElems(TotalSlots, nullptr);
+      for (uint32_t s = 0; s < TotalSlots; ++s) {
+        uint32_t PermPos = static_cast<uint32_t>((static_cast<uint64_t>(s) * HubPermP + HubPermOff) %
+                                                 TotalSlots);
+        TableElems[PermPos] = BlockAddress::get(&F, blockAtSlot[s]);
+      }
+
+      ArrayType *ArrTy = ArrayType::get(PtrTy, TotalSlots);
+      std::string TblName =
+          "kw.cff.hub." + toHex64(fnv1a64(F.getName()) ^ nextRand(rng) ^ h);
+      auto *TableGV = new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage,
+                                         ConstantArray::get(ArrTy, TableElems), TblName);
+      TableGV->setAlignment(Align(8));
+
+      Value *PermIdx = DB.CreateURem(
+          DB.CreateAdd(DB.CreateMul(SlotIdx, ConstantInt::get(I32, HubPermP), "kw.cff.pm"),
+                       ConstantInt::get(I32, HubPermOff), "kw.cff.po"),
+          ConstantInt::get(I32, TotalSlots), "kw.cff.pi");
+      Value *Idx64 = DB.CreateZExt(PermIdx, I64, "kw.cff.i64");
+      Value *SlotPtr = DB.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.cff.tp");
+      LoadInst *TargetAddr = DB.CreateLoad(PtrTy, SlotPtr, "kw.cff.dst");
+      IndirectBrInst *IBR = DB.CreateIndirectBr(TargetAddr, TotalSlots);
+      for (uint32_t s = 0; s < TotalSlots; ++s) {
+        IBR->addDestination(blockAtSlot[s]);
+      }
+    } else {
+      SwitchInst *Sw = DB.CreateSwitch(SlotIdx, DefaultTrapBB, TotalSlots);
+      for (uint32_t s = 0; s < TotalSlots; ++s) {
+        Sw->addCase(ConstantInt::get(I32, s), blockAtSlot[s]);
+      }
+    }
+  }
+
+  auto emitDiffUncond = [&](IRBuilder<> &B, uint32_t CurId, uint32_t NextId) {
+    LoadInst *RawCur = B.CreateLoad(I32, StateVar, true, "kw.cff.cs");
+    Value *Cur = insertOpaqueBarrier(B, M, RawCur, "kw.cff.cb");
+    uint32_t OddM = static_cast<uint32_t>((nextRand(rng) | 1ULL));
+    uint32_t XorC = static_cast<uint32_t>(nextRand(rng) | 1ULL);
+    uint32_t AddC = (NextId ^ XorC) - (CurId * OddM);
+    Value *MulV = B.CreateMul(Cur, ConstantInt::get(I32, OddM), "kw.cff.dm");
+    Value *AddV = B.CreateAdd(MulV, ConstantInt::get(I32, AddC), "kw.cff.da");
+    Value *NextV = B.CreateXor(AddV, ConstantInt::get(I32, XorC), "kw.cff.dn");
+    B.CreateStore(NextV, StateVar, true);
   };
 
-  auto rewriteTerminator = [&](BasicBlock *BB, Instruction *Term, Value *ActiveKey,
-                               BasicBlock *NextLoopBB) {
+  auto emitDiffCond = [&](IRBuilder<> &B, Value *Cond, uint32_t CurId, uint32_t TrueId,
+                          uint32_t FalseId) {
+    LoadInst *RawCur = B.CreateLoad(I32, StateVar, true, "kw.cff.cs");
+    Value *Cur = insertOpaqueBarrier(B, M, RawCur, "kw.cff.cb");
+    uint32_t OddM = static_cast<uint32_t>((nextRand(rng) | 1ULL));
+    uint32_t XorC = static_cast<uint32_t>(nextRand(rng) | 1ULL);
+    uint32_t DJ = (TrueId ^ XorC) - (CurId * OddM);
+    uint32_t DK = (FalseId ^ XorC) - (CurId * OddM);
+
+    Value *Mask = B.CreateSExt(Cond, I32, "kw.cff.bm");
+    Value *Delta = B.CreateXor(
+        ConstantInt::get(I32, DK),
+        B.CreateAnd(Mask, ConstantInt::get(I32, DJ ^ DK), "kw.cff.ba"), "kw.cff.bd");
+    Value *MulV = B.CreateMul(Cur, ConstantInt::get(I32, OddM), "kw.cff.dm");
+    Value *NextV = B.CreateXor(B.CreateAdd(MulV, Delta, "kw.cff.da"),
+                               ConstantInt::get(I32, XorC), "kw.cff.dn");
+    B.CreateStore(NextV, StateVar, true);
+  };
+
+  auto emitEntryStateInit = [&](IRBuilder<> &B, Value *TargetState) {
+    if (AllowPoolKeys) {
+      unsigned ESlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+      uint32_t EK = static_cast<uint32_t>(Pool.Values[ESlot]);
+      Value *K32 = B.CreateTrunc(loadKeyPoolSlot(B, M, Pool, ESlot, "kw.cff.ek"), I32, "kw.cff.ek32");
+      Value *Blinded = B.CreateXor(B.CreateXor(TargetState, ConstantInt::get(I32, EK), "kw.cff.es"),
+                                   K32, "kw.cff.ev");
+      B.CreateStore(Blinded, StateVar, true);
+    } else {
+      B.CreateStore(insertOpaqueBarrier(B, M, TargetState, "kw.cff.ev"), StateVar, true);
+    }
+  };
+
+  Instruction *EntryTerm = Entry->getTerminator();
+  {
+    IRBuilder<> InitB(EntryTerm);
+    InitB.CreateStore(ConstantInt::get(I64, 0), ShadowSlot);
+    if (auto *Br = dyn_cast<BranchInst>(EntryTerm)) {
+      Value *InitId = nullptr;
+      if (Br->isUnconditional()) {
+        InitId = ConstantInt::get(I32, stateIdMap[Br->getSuccessor(0)]);
+      } else {
+        uint32_t Id0 = stateIdMap[Br->getSuccessor(0)];
+        uint32_t Id1 = stateIdMap[Br->getSuccessor(1)];
+        Value *M32 = InitB.CreateSExt(Br->getCondition(), I32, "kw.cff.em");
+        InitId = InitB.CreateXor(
+            ConstantInt::get(I32, Id1),
+            InitB.CreateAnd(M32, ConstantInt::get(I32, Id0 ^ Id1), "kw.cff.ea"), "kw.cff.ei");
+      }
+      emitEntryStateInit(InitB, InitId);
+      Br->eraseFromParent();
+      BranchInst::Create(Hubs[0], Entry);
+    } else if (auto *Sw = dyn_cast<SwitchInst>(EntryTerm)) {
+      Value *Cond = Sw->getCondition();
+      Value *CurIdV = ConstantInt::get(I32, stateIdMap[Sw->getDefaultDest()]);
+      for (auto Case : Sw->cases()) {
+        Value *Eq = InitB.CreateICmpEQ(Cond, Case.getCaseValue(), "kw.cff.esw");
+        Value *M32 = InitB.CreateSExt(Eq, I32, "kw.cff.eswm");
+        Value *CId = ConstantInt::get(I32, stateIdMap[Case.getCaseSuccessor()]);
+        CurIdV = InitB.CreateXor(
+            CurIdV, InitB.CreateAnd(M32, InitB.CreateXor(CurIdV, CId, "kw.cff.eswx"), "kw.cff.eswa"),
+            "kw.cff.esws");
+      }
+      emitEntryStateInit(InitB, CurIdV);
+      Sw->eraseFromParent();
+      BranchInst::Create(Hubs[0], Entry);
+    }
+  }
+
+  std::vector<BasicBlock *> wireableRealBlocks;
+
+  for (BasicBlock *BB : origBBs) {
+    uint32_t CurId = stateIdMap[BB];
+    BasicBlock *TargetHub = Hubs[nextRand(rng) % NumHubs];
+    Instruction *Term = BB->getTerminator();
+
     if (auto *Br = dyn_cast<BranchInst>(Term)) {
       IRBuilder<> B(Br);
-      Value *TargetId = nullptr;
       if (Br->isUnconditional()) {
-        TargetId = ConstantInt::get(I32, stateMap[Br->getSuccessor(0)]);
+        emitDiffUncond(B, CurId, stateIdMap[Br->getSuccessor(0)]);
       } else {
-        TargetId = B.CreateSelect(Br->getCondition(),
-                                  ConstantInt::get(I32, stateMap[Br->getSuccessor(0)]),
-                                  ConstantInt::get(I32, stateMap[Br->getSuccessor(1)]),
-                                  "kw.cff.bsel");
+        emitDiffCond(B, Br->getCondition(), CurId, stateIdMap[Br->getSuccessor(0)],
+                     stateIdMap[Br->getSuccessor(1)]);
       }
-      emitEncryptedStateStore(B, TargetId, ActiveKey);
       Br->eraseFromParent();
-      BranchInst::Create(NextLoopBB, BB);
+      BranchInst::Create(TargetHub, BB);
+      wireableRealBlocks.push_back(BB);
     } else if (auto *SwInst = dyn_cast<SwitchInst>(Term)) {
       if (SwInst->getNumCases() <= 64) {
         IRBuilder<> B(SwInst);
+        LoadInst *RawCur = B.CreateLoad(I32, StateVar, true, "kw.cff.cs");
+        Value *Cur = insertOpaqueBarrier(B, M, RawCur, "kw.cff.cb");
+        uint32_t OddM = static_cast<uint32_t>((nextRand(rng) | 1ULL));
+        uint32_t XorC = static_cast<uint32_t>(nextRand(rng) | 1ULL);
+        uint32_t DefDelta = (stateIdMap[SwInst->getDefaultDest()] ^ XorC) - (CurId * OddM);
+        Value *Delta = ConstantInt::get(I32, DefDelta);
         Value *Cond = SwInst->getCondition();
-        Value *TargetId = ConstantInt::get(I32, stateMap[SwInst->getDefaultDest()]);
         for (auto Case : SwInst->cases()) {
+          uint32_t CaseDelta = (stateIdMap[Case.getCaseSuccessor()] ^ XorC) - (CurId * OddM);
           Value *Eq = B.CreateICmpEQ(Cond, Case.getCaseValue(), "kw.cff.sweq");
-          Value *CaseState = ConstantInt::get(I32, stateMap[Case.getCaseSuccessor()]);
-          TargetId = B.CreateSelect(Eq, CaseState, TargetId, "kw.cff.swsel");
+          Value *M32 = B.CreateSExt(Eq, I32, "kw.cff.swm");
+          Delta = B.CreateXor(
+              Delta,
+              B.CreateAnd(M32, B.CreateXor(Delta, ConstantInt::get(I32, CaseDelta), "kw.cff.swx"),
+                          "kw.cff.swa"),
+              "kw.cff.swd");
         }
-        emitEncryptedStateStore(B, TargetId, ActiveKey);
+        Value *NextV = B.CreateXor(
+            B.CreateAdd(B.CreateMul(Cur, ConstantInt::get(I32, OddM), "kw.cff.dm"), Delta,
+                        "kw.cff.da"),
+            ConstantInt::get(I32, XorC), "kw.cff.dn");
+        B.CreateStore(NextV, StateVar, true);
         SwInst->eraseFromParent();
-        BranchInst::Create(NextLoopBB, BB);
+        BranchInst::Create(TargetHub, BB);
+        wireableRealBlocks.push_back(BB);
       } else {
         DenseMap<BasicBlock *, BasicBlock *> trampolines;
         auto getTrampoline = [&](BasicBlock *Dest) -> BasicBlock * {
           auto It = trampolines.find(Dest);
           if (It != trampolines.end()) return It->second;
-          BasicBlock *Tramp = BasicBlock::Create(Ctx, "kw.cff.tramp", &F, LoopEnd);
+          BasicBlock *Tramp = BasicBlock::Create(Ctx, "kw.cff.tramp", &F);
           IRBuilder<> TB(Tramp);
-          LoadInst *TrampKey = TB.CreateLoad(I32, KeyVar, true, "kw.cff.tkey");
-          emitEncryptedStateStore(TB, ConstantInt::get(I32, stateMap[Dest]), TrampKey);
-          TB.CreateBr(NextLoopBB);
+          emitDiffUncond(TB, CurId, stateIdMap[Dest]);
+          TB.CreateBr(TargetHub);
           trampolines[Dest] = Tramp;
           return Tramp;
         };
@@ -204,73 +446,52 @@ bool runControlFlowFlattening(Function &F, Module &M, GlobalVariable *OpaqueSeed
         }
       }
     }
-  };
-
-  Instruction *EntryTerm = Entry->getTerminator();
-  {
-    IRBuilder<> InitB(EntryTerm);
-    LoadInst *Seed64 = InitB.CreateLoad(I64, OpaqueSeedGV, true, "kw.cff.seed");
-    Value *SeedBar = insertOpaqueBarrier(InitB, M, Seed64, "kw.cff.sbar");
-    Value *Seed32 = InitB.CreateTrunc(SeedBar, I32, "kw.cff.s32");
-    uint32_t EntrySalt = static_cast<uint32_t>(nextRand(rng) | 1u);
-    Value *InitKey = InitB.CreateXor(Seed32, ConstantInt::get(I32, EntrySalt), "kw.cff.ikey");
-    InitB.CreateStore(InitKey, KeyVar, true);
-    rewriteTerminator(Entry, EntryTerm, InitKey, LoopEntry);
   }
 
-  IRBuilder<> DispB(LoopEntry);
-  LoadInst *EncState = DispB.CreateLoad(I32, StateVar, true, "kw.cff.enc");
-  LoadInst *CurKey = DispB.CreateLoad(I32, KeyVar, true, "kw.cff.key");
-  Value *DecMask = DispB.CreateXor(createRotl32(DispB, CurKey, DispatchRot),
-                                   ConstantInt::get(I32, DispatchMaskConst), "kw.cff.dmask");
-  Value *Unadded = DispB.CreateSub(EncState, CurKey, "kw.cff.unadd");
-  Value *DecState = DispB.CreateXor(Unadded, DecMask, "kw.cff.dec");
-  SwitchInst *Sw = DispB.CreateSwitch(
-      DecState, DefaultBB, static_cast<unsigned>(origBBs.size() + decoyStates));
+  for (size_t d = 0; d < decoyBBs.size(); ++d) {
+    BasicBlock *DecoyBB = decoyBBs[d];
+    uint32_t DecoyId = stateIdMap[DecoyBB];
+    BasicBlock *TargetHub = Hubs[nextRand(rng) % NumHubs];
 
-  for (size_t i = 0; i < origBBs.size(); ++i) {
-    BasicBlock *BB = origBBs[i];
-    BB->moveBefore(LoopEnd);
-    Sw->addCase(ConstantInt::get(I32, stateIds[i]), BB);
-
-    Instruction *Term = BB->getTerminator();
-    if (isa<BranchInst>(Term) || isa<SwitchInst>(Term)) {
-      IRBuilder<> KB(Term);
-      uint32_t BlockAddSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
-      unsigned BlockRot = 1u + static_cast<unsigned>(nextRand(rng) % 31u);
-      uint32_t BlockXorSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
-
-      LoadInst *PrevKey = KB.CreateLoad(I32, KeyVar, true, "kw.cff.pkey");
-      Value *KAdd = KB.CreateAdd(PrevKey, ConstantInt::get(I32, BlockAddSalt), "kw.cff.kadd");
-      Value *KRot = createRotl32(KB, KAdd, BlockRot);
-      Value *NextKey = KB.CreateXor(KRot, ConstantInt::get(I32, BlockXorSalt), "kw.cff.nkey");
-      KB.CreateStore(NextKey, KeyVar, true);
-
-      rewriteTerminator(BB, Term, NextKey, LoopEnd);
-    }
-  }
-
-  for (unsigned d = 0; d < decoyStates; ++d) {
-    uint32_t DecoyId = allocUniqueStateId();
-    BasicBlock *DecoyBB = BasicBlock::Create(Ctx, "kw.cff.decoy", &F, LoopEnd);
     IRBuilder<> DB(DecoyBB);
-    LoadInst *A = DB.CreateLoad(I64, OpaqueSeedGV, true, "kw.decoy.a");
-    LoadInst *C = DB.CreateLoad(I64, OpaqueSaltGV, true, "kw.decoy.b");
-    Value *Mix = DB.CreateXor(DB.CreateAdd(A, C, "kw.decoy.sum"),
-                              ConstantInt::get(I64, nextRand(rng) | 1ULL), "kw.decoy.x");
-    (void)insertOpaqueBarrier(DB, M, Mix, "kw.decoy.sink");
+    Value *LiveV = harvestLiveInt64(DB, M, F, nullptr, nullptr, &Pool, AllowPoolKeys, rng);
+    Value *Mix = DB.CreateXor(
+        DB.CreateMul(LiveV, ConstantInt::get(I64, (nextRand(rng) | 1ULL)), "kw.decoy.m"),
+        ConstantInt::get(I64, nextRand(rng) | 1ULL), "kw.decoy.x");
+    Value *BarMix = insertOpaqueBarrier(DB, M, Mix, "kw.decoy.sink");
+    DB.CreateStore(BarMix, ShadowSlot, true);
 
-    LoadInst *PrevKey = DB.CreateLoad(I32, KeyVar, true, "kw.decoy.pk");
-    Value *NextKey = DB.CreateXor(
-        createRotl32(DB, DB.CreateAdd(PrevKey, ConstantInt::get(I32, nextRand(rng) | 1u)),
-                     1u + static_cast<unsigned>(nextRand(rng) % 31u)),
-        ConstantInt::get(I32, nextRand(rng) | 1u), "kw.decoy.nk");
-    DB.CreateStore(NextKey, KeyVar, true);
+    unsigned Writes = 0;
+    for (AllocaInst *SpillA : decodableIntSpills) {
+      if (Writes >= 2) break;
+      Type *STy = SpillA->getAllocatedType();
+      Value *FakeVal = (STy == I64) ? BarMix : DB.CreateTrunc(BarMix, STy, "kw.decoy.st");
+      DB.CreateStore(FakeVal, SpillA);
+      ++Writes;
+    }
 
-    uint32_t BogusNext = stateIds[nextRand(rng) % origBBs.size()];
-    emitEncryptedStateStore(DB, ConstantInt::get(I32, BogusNext), NextKey);
-    DB.CreateBr(LoopEnd);
-    Sw->addCase(ConstantInt::get(I32, DecoyId), DecoyBB);
+    uint32_t BogusNext = stateIdMap[origBBs[nextRand(rng) % origBBs.size()]];
+    emitDiffUncond(DB, DecoyId, BogusNext);
+    DB.CreateBr(TargetHub);
+  }
+
+  if (!wireableRealBlocks.empty() && !decoyBBs.empty()) {
+    for (size_t d = 0; d < decoyBBs.size(); ++d) {
+      BasicBlock *HostBB = wireableRealBlocks[d % wireableRealBlocks.size()];
+      auto *UncondBr = dyn_cast<BranchInst>(HostBB->getTerminator());
+      if (!UncondBr || !UncondBr->isUnconditional()) continue;
+      BasicBlock *RealHub = UncondBr->getSuccessor(0);
+      UncondBr->eraseFromParent();
+
+      IRBuilder<> WB(HostBB);
+      Value *AlwaysTrue = emitBijectionOpaqueTrue(WB, M, F, nullptr, nullptr, &Pool, AllowPoolKeys,
+                                                  rng);
+      if ((nextRand(rng) & 1ULL) == 0) {
+        WB.CreateCondBr(AlwaysTrue, RealHub, decoyBBs[d]);
+      } else {
+        WB.CreateCondBr(WB.CreateNot(AlwaysTrue, "kw.cff.df"), decoyBBs[d], RealHub);
+      }
+    }
   }
 
   return true;

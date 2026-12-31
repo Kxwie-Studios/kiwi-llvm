@@ -22,6 +22,10 @@ enum class TargetMode {
 struct PassMask {
   bool split = true;
   bool str = true;
+  bool data = true;
+  bool merge = true;
+  bool vm = false;
+  bool antidecomp = true;
   bool bcf = true;
   bool cff = true;
   bool ibr = true;
@@ -32,7 +36,8 @@ struct PassMask {
   bool mba = true;
 
   bool anyFunctionPass() const {
-    return split || bcf || cff || ibr || icall || gep || cmp || constBlind || mba;
+    return split || antidecomp || bcf || cff || ibr || icall || gep || cmp || constBlind || mba ||
+           vm;
   }
 };
 
@@ -45,16 +50,19 @@ struct PassConfig {
 
   unsigned splitCount = 2;
   unsigned bcfProb = 55;
+  unsigned bcfCloneProb = 35;
   unsigned bcfMaxLoopDepth = 1;
   unsigned cffDecoyStates = 3;
   unsigned mbaDensity = 70;
   unsigned mbaDepth = 1;
-  unsigned maxConstSites = 96;
+  unsigned maxConstSites = 112;
   unsigned maxGepSites = 64;
   unsigned maxCmpSites = 64;
   unsigned minStringLen = 4;
   bool stackStrings = true;
   bool encryptAllStrings = false;
+  bool lazyInit = true;
+  bool allowInline = false;
   bool skipO0 = false;
   bool atO0 = false;
   bool printStats = false;
@@ -77,11 +85,22 @@ struct PassConfig {
 };
 
 struct StringEncryptResult {
+  unsigned perLoadEncrypted = 0;
   unsigned stackEncrypted = 0;
   unsigned ctorEncrypted = 0;
   std::vector<llvm::Function *> decryptHelpers;
 
-  unsigned total() const { return stackEncrypted + ctorEncrypted; }
+  unsigned total() const { return perLoadEncrypted + stackEncrypted + ctorEncrypted; }
+};
+
+struct MergeResult {
+  unsigned functionsMerged = 0;
+  std::vector<llvm::Function *> mergedSuperFunctions;
+};
+
+struct VmResult {
+  unsigned functionsVirtualized = 0;
+  std::vector<llvm::Function *> vmInterpreters;
 };
 
 struct PassStats {
@@ -93,8 +112,13 @@ struct PassStats {
   unsigned instsBefore = 0;
   unsigned instsAfter = 0;
   unsigned blocksSplit = 0;
+  unsigned stringsPerLoad = 0;
   unsigned stringsStack = 0;
   unsigned stringsCtor = 0;
+  unsigned dataTablesObfuscated = 0;
+  unsigned functionsMerged = 0;
+  unsigned functionsVirtualized = 0;
+  unsigned antiDecompApplied = 0;
   unsigned bcfBlocksAdded = 0;
   unsigned functionsFlattened = 0;
   unsigned indirectBranches = 0;

@@ -7,11 +7,6 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/Alignment.h"
-#if LLVM_VERSION_MAJOR >= 17
-#include "llvm/TargetParser/Triple.h"
-#else
-#include "llvm/ADT/Triple.h"
-#endif
 
 #include <algorithm>
 #include <vector>
@@ -20,43 +15,73 @@ using namespace llvm;
 
 namespace kiwi_llvm {
 
-unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
-                              uint64_t IbrKeyInit, std::mt19937_64 &rng) {
-  Triple TT(M.getTargetTriple());
-  if (TT.isWasm() || TT.isBPF() || TT.isNVPTX() || TT.isAMDGPU()) return 0;
-  if (F.hasComdat() || !F.hasExactDefinition()) return 0;
+namespace {
+
+static Value *emitMbaXor32(IRBuilder<> &B, Value *A, Value *C, std::mt19937_64 &rng) {
+  Type *I32 = A->getType();
+  if ((nextRand(rng) & 1ULL) == 0) {
+    return B.CreateSub(B.CreateOr(A, C, "kw.ibr.o"), B.CreateAnd(A, C, "kw.ibr.a"), "kw.ibr.idx");
+  }
+  Value *Sum = B.CreateAdd(A, C, "kw.ibr.s");
+  Value *TwoAnd = B.CreateShl(B.CreateAnd(A, C, "kw.ibr.a"), ConstantInt::get(I32, 1), "kw.ibr.sh");
+  return B.CreateSub(Sum, TwoAnd, "kw.ibr.idx");
+}
+
+}
+
+unsigned runIndirectBranching(Function &F, Module &M, RuntimeKeyPool &Pool, std::mt19937_64 &rng) {
+  if (!supportsBlockAddressTable(M, F)) return 0;
 
   BasicBlock *Entry = &F.getEntryBlock();
 
   std::vector<BranchInst *> Branches;
+  std::vector<SwitchInst *> Switches;
   SmallPtrSet<BasicBlock *, 32> TargetSet;
   std::vector<BasicBlock *> Targets;
 
   for (BasicBlock &BB : F) {
     if (BB.isEHPad()) continue;
-    auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
-    if (!Br) continue;
-
-    bool Eligible = true;
-    for (unsigned i = 0; i < Br->getNumSuccessors(); ++i) {
-      BasicBlock *Succ = Br->getSuccessor(i);
-      if (Succ == Entry || Succ->isEHPad()) {
-        Eligible = false;
-        break;
+    Instruction *Term = BB.getTerminator();
+    if (auto *Br = dyn_cast<BranchInst>(Term)) {
+      bool Eligible = true;
+      for (unsigned i = 0; i < Br->getNumSuccessors(); ++i) {
+        BasicBlock *Succ = Br->getSuccessor(i);
+        if (Succ == Entry || Succ->isEHPad()) {
+          Eligible = false;
+          break;
+        }
       }
-    }
-    if (!Eligible) continue;
-
-    Branches.push_back(Br);
-    for (unsigned i = 0; i < Br->getNumSuccessors(); ++i) {
-      BasicBlock *Succ = Br->getSuccessor(i);
-      if (TargetSet.insert(Succ).second) {
-        Targets.push_back(Succ);
+      if (!Eligible) continue;
+      Branches.push_back(Br);
+      for (unsigned i = 0; i < Br->getNumSuccessors(); ++i) {
+        BasicBlock *Succ = Br->getSuccessor(i);
+        if (TargetSet.insert(Succ).second) {
+          Targets.push_back(Succ);
+        }
+      }
+    } else if (auto *Sw = dyn_cast<SwitchInst>(Term)) {
+      if (Sw->getNumCases() > 128) continue;
+      BasicBlock *Def = Sw->getDefaultDest();
+      if (Def == Entry || Def->isEHPad()) continue;
+      bool Eligible = true;
+      for (auto Case : Sw->cases()) {
+        BasicBlock *Succ = Case.getCaseSuccessor();
+        if (Succ == Entry || Succ->isEHPad()) {
+          Eligible = false;
+          break;
+        }
+      }
+      if (!Eligible) continue;
+      Switches.push_back(Sw);
+      if (TargetSet.insert(Def).second) Targets.push_back(Def);
+      for (auto Case : Sw->cases()) {
+        BasicBlock *Succ = Case.getCaseSuccessor();
+        if (TargetSet.insert(Succ).second) Targets.push_back(Succ);
       }
     }
   }
 
-  if (Branches.empty() || Targets.size() < 2) return 0;
+  if ((Branches.empty() && Switches.empty()) || Targets.size() < 2) return 0;
 
   LLVMContext &Ctx = F.getContext();
   Type *I32 = Type::getInt32Ty(Ctx);
@@ -85,22 +110,22 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
   ArrayType *ArrTy = ArrayType::get(PtrTy, TableElems.size());
   Constant *ArrInit = ConstantArray::get(ArrTy, TableElems);
   std::string TableName = "kw.ibr.tbl." + toHex64(fnv1a64(F.getName()) ^ nextRand(rng));
-  auto *TableGV = new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage,
-                                     ArrInit, TableName);
+  auto *TableGV =
+      new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage, ArrInit, TableName);
   TableGV->setAlignment(Align(8));
 
-  uint32_t BaseKey32 = static_cast<uint32_t>(IbrKeyInit);
   Value *Zero64 = ConstantInt::get(I64, 0);
   unsigned Converted = 0;
 
   for (BranchInst *Br : Branches) {
     BasicBlock *ParentBB = Br->getParent();
     IRBuilder<> B(Br);
+    unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+    uint32_t BaseKey32 = static_cast<uint32_t>(Pool.Values[PoolSlot]);
     uint32_t SiteSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
     uint32_t Mask32 = BaseKey32 + SiteSalt;
 
-    LoadInst *RawKey = B.CreateLoad(I64, IbrKeyGV, true, "kw.ibr.k64");
-    Value *BarKey = insertOpaqueBarrier(B, M, RawKey, "kw.ibr.kbar");
+    Value *BarKey = loadKeyPoolSlot(B, M, Pool, PoolSlot, "kw.ibr.kp");
     Value *Key32 = B.CreateTrunc(BarKey, I32, "kw.ibr.k32");
     Value *KeyMixed = B.CreateAdd(Key32, ConstantInt::get(I32, SiteSalt), "kw.ibr.kmix");
 
@@ -116,14 +141,16 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
     if (DistinctCond) {
       uint32_t Enc0 = IndexMap[Succ0] ^ Mask32;
       uint32_t Enc1 = IndexMap[Succ1] ^ Mask32;
-      EncIdx = B.CreateSelect(Br->getCondition(), ConstantInt::get(I32, Enc0),
-                              ConstantInt::get(I32, Enc1), "kw.ibr.sel");
+      Value *M32 = B.CreateSExt(Br->getCondition(), I32, "kw.ibr.bm");
+      EncIdx = B.CreateXor(ConstantInt::get(I32, Enc1),
+                           B.CreateAnd(M32, ConstantInt::get(I32, Enc0 ^ Enc1), "kw.ibr.ba"),
+                           "kw.ibr.enc");
     } else {
       uint32_t Enc0 = IndexMap[Succ0] ^ Mask32;
       EncIdx = ConstantInt::get(I32, Enc0);
     }
 
-    Value *RealIdx = B.CreateXor(EncIdx, KeyMixed, "kw.ibr.idx");
+    Value *RealIdx = emitMbaXor32(B, EncIdx, KeyMixed, rng);
     Value *Idx64 = B.CreateZExt(RealIdx, I64, "kw.ibr.idx64");
     Value *SlotPtr = B.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.ibr.slot");
     LoadInst *TargetAddr = B.CreateLoad(PtrTy, SlotPtr, "kw.ibr.dst");
@@ -138,6 +165,68 @@ unsigned runIndirectBranching(Function &F, Module &M, GlobalVariable *IbrKeyGV,
     }
 
     Br->eraseFromParent();
+    ++Converted;
+  }
+
+  for (SwitchInst *Sw : Switches) {
+    BasicBlock *ParentBB = Sw->getParent();
+    IRBuilder<> B(Sw);
+    unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+    uint32_t BaseKey32 = static_cast<uint32_t>(Pool.Values[PoolSlot]);
+    uint32_t SiteSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
+    uint32_t Mask32 = BaseKey32 + SiteSalt;
+
+    Value *BarKey = loadKeyPoolSlot(B, M, Pool, PoolSlot, "kw.ibr.kp");
+    Value *Key32 = B.CreateTrunc(BarKey, I32, "kw.ibr.k32");
+    Value *KeyMixed = B.CreateAdd(Key32, ConstantInt::get(I32, SiteSalt), "kw.ibr.kmix");
+
+    DenseMap<BasicBlock *, unsigned> SuccCounts;
+    std::vector<BasicBlock *> UniqueSuccs;
+    auto countSucc = [&](BasicBlock *Dest) {
+      unsigned &C = SuccCounts[Dest];
+      if (C == 0) UniqueSuccs.push_back(Dest);
+      ++C;
+    };
+    countSucc(Sw->getDefaultDest());
+    for (auto Case : Sw->cases()) {
+      countSucc(Case.getCaseSuccessor());
+    }
+
+    for (BasicBlock *Dest : UniqueSuccs) {
+      unsigned C = SuccCounts[Dest];
+      for (unsigned k = 1; k < C; ++k) {
+        Dest->removePredecessor(ParentBB, true);
+      }
+    }
+
+    Value *Cond = Sw->getCondition();
+    Value *EncIdx = ConstantInt::get(I32, IndexMap[Sw->getDefaultDest()] ^ Mask32);
+    for (auto Case : Sw->cases()) {
+      uint32_t CaseEnc = IndexMap[Case.getCaseSuccessor()] ^ Mask32;
+      Value *Eq = B.CreateICmpEQ(Cond, Case.getCaseValue(), "kw.ibr.sweq");
+      Value *M32 = B.CreateSExt(Eq, I32, "kw.ibr.swm");
+      EncIdx = B.CreateXor(
+          EncIdx,
+          B.CreateAnd(M32, B.CreateXor(EncIdx, ConstantInt::get(I32, CaseEnc), "kw.ibr.swx"),
+                      "kw.ibr.swa"),
+          "kw.ibr.sws");
+    }
+
+    Value *RealIdx = emitMbaXor32(B, EncIdx, KeyMixed, rng);
+    Value *Idx64 = B.CreateZExt(RealIdx, I64, "kw.ibr.idx64");
+    Value *SlotPtr = B.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.ibr.slot");
+    LoadInst *TargetAddr = B.CreateLoad(PtrTy, SlotPtr, "kw.ibr.dst");
+
+    IndirectBrInst *IBR =
+        B.CreateIndirectBr(TargetAddr, static_cast<unsigned>(UniqueSuccs.size() + 1));
+    for (BasicBlock *Dest : UniqueSuccs) {
+      IBR->addDestination(Dest);
+    }
+    if (UniqueSuccs.size() == 1) {
+      IBR->addDestination(TrapBB);
+    }
+
+    Sw->eraseFromParent();
     ++Converted;
   }
 

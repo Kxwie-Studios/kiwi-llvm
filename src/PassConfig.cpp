@@ -99,7 +99,7 @@ static void collectReferencedGlobals(const Constant *C,
 }
 
 static bool isRuntimeOrCompilerHelper(StringRef Name) {
-  if (Name.starts_with("__kiwi_") || Name.starts_with("llvm.") ||
+  if (Name.starts_with("__kiwi_") || Name.starts_with("kw.") || Name.starts_with("llvm.") ||
       Name.starts_with("__sanitizer") || Name.starts_with("__asan") ||
       Name.starts_with("__ubsan") || Name.starts_with("__msan") ||
       Name.starts_with("__tsan") || Name.starts_with("__gcov") ||
@@ -161,6 +161,10 @@ PassMask parsePassList(StringRef Spec) {
   PassMask M{};
   M.split = false;
   M.str = false;
+  M.data = false;
+  M.merge = false;
+  M.vm = false;
+  M.antidecomp = false;
   M.bcf = false;
   M.cff = false;
   M.ibr = false;
@@ -175,15 +179,26 @@ PassMask parsePassList(StringRef Spec) {
   for (StringRef Raw : Parts) {
     std::string Tok = toLowerTrim(Raw);
     if (Tok == "all") {
-      M.split = M.str = M.bcf = M.cff = M.ibr = M.icall = M.gep = M.cmp = M.constBlind = M.mba =
-          true;
+      M.split = M.str = M.data = M.merge = M.antidecomp = M.bcf = M.cff = M.ibr = M.icall =
+          M.gep = M.cmp = M.constBlind = M.mba = true;
+    } else if (Tok == "max") {
+      M.split = M.str = M.data = M.merge = M.vm = M.antidecomp = M.bcf = M.cff = M.ibr =
+          M.icall = M.gep = M.cmp = M.constBlind = M.mba = true;
     } else if (Tok == "none") {
-      M.split = M.str = M.bcf = M.cff = M.ibr = M.icall = M.gep = M.cmp = M.constBlind = M.mba =
-          false;
+      M.split = M.str = M.data = M.merge = M.vm = M.antidecomp = M.bcf = M.cff = M.ibr =
+          M.icall = M.gep = M.cmp = M.constBlind = M.mba = false;
     } else if (Tok == "split" || Tok == "bbsplit") {
       M.split = true;
     } else if (Tok == "str" || Tok == "string" || Tok == "strings") {
       M.str = true;
+    } else if (Tok == "data" || Tok == "table" || Tok == "tables") {
+      M.data = true;
+    } else if (Tok == "merge" || Tok == "fnmerge") {
+      M.merge = true;
+    } else if (Tok == "vm" || Tok == "virt" || Tok == "virtualize") {
+      M.vm = true;
+    } else if (Tok == "antidecomp" || Tok == "frame" || Tok == "anti") {
+      M.antidecomp = true;
     } else if (Tok == "bcf" || Tok == "bogus") {
       M.bcf = true;
     } else if (Tok == "cff" || Tok == "fla" || Tok == "flatten") {
@@ -216,7 +231,7 @@ PassConfig PassConfig::fromEnvironment(const Module &M, bool AtO0) {
   uint64_t IdHash = fnv1a64(moduleBasename(M));
   if (SeedEnv && SeedEnv[0] != '\0') {
     Cfg.deterministicSeed = true;
-    Cfg.seed = splitmix64(fnv1a64(SeedEnv) ^ IdHash ^ 0x4B575F4C4C564D31ULL);
+    Cfg.seed = splitmix64(fnv1a64(SeedEnv) ^ IdHash ^ 0x4B575F4C4C564D32ULL);
   } else {
     std::random_device rd;
     uint64_t R = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
@@ -226,7 +241,7 @@ PassConfig PassConfig::fromEnvironment(const Module &M, bool AtO0) {
   if (const char *PresetEnv = std::getenv("KIWI_LLVM_PRESET")) {
     std::string P = toLowerTrim(PresetEnv);
     if (P == "light") {
-      Cfg.passes = parsePassList("gep,cmp,const,mba");
+      Cfg.passes = parsePassList("data,gep,cmp,const,mba");
       Cfg.mbaDensity = 50;
       Cfg.mbaDepth = 1;
       Cfg.maxConstSites = 48;
@@ -234,9 +249,10 @@ PassConfig PassConfig::fromEnvironment(const Module &M, bool AtO0) {
       Cfg.maxCmpSites = 32;
       Cfg.cffDecoyStates = 0;
     } else if (P == "balanced") {
-      Cfg.passes = parsePassList("all");
+      Cfg.passes = parsePassList("split,str,data,bcf,cff,ibr,icall,gep,cmp,const,mba");
       Cfg.splitCount = 2;
       Cfg.bcfProb = 30;
+      Cfg.bcfCloneProb = 20;
       Cfg.bcfMaxLoopDepth = 0;
       Cfg.cffDecoyStates = 2;
       Cfg.mbaDensity = 60;
@@ -248,11 +264,24 @@ PassConfig PassConfig::fromEnvironment(const Module &M, bool AtO0) {
       Cfg.passes = parsePassList("all");
       Cfg.splitCount = 3;
       Cfg.bcfProb = 85;
+      Cfg.bcfCloneProb = 50;
       Cfg.bcfMaxLoopDepth = 4;
       Cfg.cffDecoyStates = 5;
       Cfg.mbaDensity = 100;
       Cfg.mbaDepth = 2;
-      Cfg.maxConstSites = 160;
+      Cfg.maxConstSites = 192;
+      Cfg.maxGepSites = 128;
+      Cfg.maxCmpSites = 128;
+    } else if (P == "max" || P == "vm") {
+      Cfg.passes = parsePassList("max");
+      Cfg.splitCount = 3;
+      Cfg.bcfProb = 85;
+      Cfg.bcfCloneProb = 50;
+      Cfg.bcfMaxLoopDepth = 4;
+      Cfg.cffDecoyStates = 5;
+      Cfg.mbaDensity = 100;
+      Cfg.mbaDepth = 2;
+      Cfg.maxConstSites = 192;
       Cfg.maxGepSites = 128;
       Cfg.maxCmpSites = 128;
     } else {
@@ -293,16 +322,19 @@ PassConfig PassConfig::fromEnvironment(const Module &M, bool AtO0) {
 
   parseUnsignedEnv("KIWI_LLVM_SPLIT_NUM", Cfg.splitCount, 1, 8);
   parseUnsignedEnv("KIWI_LLVM_BCF_PROB", Cfg.bcfProb, 0, 100);
+  parseUnsignedEnv("KIWI_LLVM_BCF_CLONE_PROB", Cfg.bcfCloneProb, 0, 100);
   parseUnsignedEnv("KIWI_LLVM_BCF_MAX_LOOP_DEPTH", Cfg.bcfMaxLoopDepth, 0, 16);
   parseUnsignedEnv("KIWI_LLVM_CFF_DECOYS", Cfg.cffDecoyStates, 0, 12);
   parseUnsignedEnv("KIWI_LLVM_MBA_DENSITY", Cfg.mbaDensity, 0, 100);
-  parseUnsignedEnv("KIWI_LLVM_MBA_DEPTH", Cfg.mbaDepth, 1, 2);
+  parseUnsignedEnv("KIWI_LLVM_MBA_DEPTH", Cfg.mbaDepth, 1, 3);
   parseUnsignedEnv("KIWI_LLVM_MAX_CONST", Cfg.maxConstSites, 0, 512);
   parseUnsignedEnv("KIWI_LLVM_MAX_GEP", Cfg.maxGepSites, 0, 512);
   parseUnsignedEnv("KIWI_LLVM_MAX_CMP", Cfg.maxCmpSites, 0, 512);
   parseUnsignedEnv("KIWI_LLVM_STR_MIN_LEN", Cfg.minStringLen, 1, 256);
 
   Cfg.encryptAllStrings = parseBoolEnvFlag("KIWI_LLVM_STR_ALL", false);
+  Cfg.lazyInit = parseBoolEnvFlag("KIWI_LLVM_LAZY_INIT", true);
+  Cfg.allowInline = parseBoolEnvFlag("KIWI_LLVM_ALLOW_INLINE", false);
   Cfg.skipO0 = parseBoolEnvFlag("KIWI_LLVM_SKIP_O0", false);
   Cfg.printStats = parseBoolEnvFlag("KIWI_LLVM_STATS", false);
 
@@ -419,7 +451,11 @@ void PassStats::print(StringRef ModuleId) const {
          << " bb=" << blocksBefore << "->" << blocksAfter
          << " inst=" << instsBefore << "->" << instsAfter
          << " split=" << blocksSplit
-         << " str=" << stringsStack << "s+" << stringsCtor << "c"
+         << " str=" << stringsPerLoad << "p+" << stringsStack << "s+" << stringsCtor << "c"
+         << " data=" << dataTablesObfuscated
+         << " merge=" << functionsMerged
+         << " vm=" << functionsVirtualized
+         << " anti=" << antiDecompApplied
          << " bcf=" << bcfBlocksAdded
          << " cff=" << functionsFlattened
          << " ibr=" << indirectBranches
@@ -453,8 +489,13 @@ void PassStats::writeJsonReport(StringRef Path, StringRef ModuleId) const {
         << ",\"instructions_before\":" << instsBefore
         << ",\"instructions_after\":" << instsAfter
         << ",\"blocks_split\":" << blocksSplit
+        << ",\"strings_per_load\":" << stringsPerLoad
         << ",\"strings_stack\":" << stringsStack
         << ",\"strings_ctor\":" << stringsCtor
+        << ",\"data_tables_obfuscated\":" << dataTablesObfuscated
+        << ",\"functions_merged\":" << functionsMerged
+        << ",\"functions_virtualized\":" << functionsVirtualized
+        << ",\"antidecomp_applied\":" << antiDecompApplied
         << ",\"bcf_blocks\":" << bcfBlocksAdded
         << ",\"functions_flattened\":" << functionsFlattened
         << ",\"indirect_branches\":" << indirectBranches
@@ -476,8 +517,13 @@ void PassStats::writeJsonReport(StringRef Path, StringRef ModuleId) const {
       << "  \"instructions_before\": " << instsBefore << ",\n"
       << "  \"instructions_after\": " << instsAfter << ",\n"
       << "  \"blocks_split\": " << blocksSplit << ",\n"
+      << "  \"strings_per_load\": " << stringsPerLoad << ",\n"
       << "  \"strings_stack\": " << stringsStack << ",\n"
       << "  \"strings_ctor\": " << stringsCtor << ",\n"
+      << "  \"data_tables_obfuscated\": " << dataTablesObfuscated << ",\n"
+      << "  \"functions_merged\": " << functionsMerged << ",\n"
+      << "  \"functions_virtualized\": " << functionsVirtualized << ",\n"
+      << "  \"antidecomp_applied\": " << antiDecompApplied << ",\n"
       << "  \"bcf_blocks\": " << bcfBlocksAdded << ",\n"
       << "  \"functions_flattened\": " << functionsFlattened << ",\n"
       << "  \"indirect_branches\": " << indirectBranches << ",\n"

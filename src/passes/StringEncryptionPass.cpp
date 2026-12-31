@@ -1,10 +1,16 @@
 #include "kiwi_llvm/Passes.hpp"
 #include "kiwi_llvm/ObfUtils.hpp"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
@@ -27,13 +33,6 @@ enum class StringKind {
   Utf16CString,
 };
 
-struct StringTarget {
-  GlobalVariable *GV;
-  uint64_t ByteLen;
-  uint64_t Key0;
-  uint64_t Step;
-};
-
 struct StringCipherSpec {
   unsigned variant = 0;
   unsigned rounds = 1;
@@ -42,6 +41,20 @@ struct StringCipherSpec {
   unsigned shiftStep = 7;
   uint64_t mixMul = 1;
   uint64_t idxMul = 1;
+};
+
+struct CtorStringTarget {
+  GlobalVariable *GV;
+  uint64_t ByteLen;
+  uint64_t Key0;
+  uint64_t Step;
+  unsigned PoolSlot;
+};
+
+struct PerLoadSite {
+  LoadInst *LI;
+  Value *DynIdx;
+  int64_t ConstElemIdx;
 };
 
 static StringCipherSpec makeCipherSpec(std::mt19937_64 &rng) {
@@ -97,9 +110,10 @@ static Value *emitAdvanceStringCipher(IRBuilder<> &BB, Value *St, Value *StepArg
 }
 
 static bool isNonCapturingStdlibName(StringRef Name) {
-  return Name == "strlen" || Name == "strcmp" || Name == "strncmp" || Name == "memcmp" ||
-         Name == "printf" || Name == "fprintf" || Name == "puts" || Name == "fputs" ||
-         Name == "snprintf" || Name == "sprintf";
+  return Name == "strlen" || Name == "strnlen" || Name == "strcmp" || Name == "strncmp" ||
+         Name == "memcmp" || Name == "bcmp" || Name == "printf" || Name == "fprintf" ||
+         Name == "puts" || Name == "fputs" || Name == "snprintf" || Name == "sprintf" ||
+         Name == "vsnprintf" || Name == "fwrite" || Name == "write";
 }
 
 static bool isMostlyPrintableUtf8(StringRef Raw) {
@@ -130,39 +144,6 @@ static bool isPrintableUtf16CString(const ConstantDataSequential *CDS, unsigned 
     }
   }
   return (Printable * 100) >= ((N - 1) * 85);
-}
-
-static bool canUseStackDecryption(GlobalVariable *GV, const Module &M, const PassConfig &Cfg,
-                                  bool IgnoreOverrides, uint64_t Len, StringKind Kind) {
-  if (Kind != StringKind::CString) return false;
-  if (!Cfg.stackStrings || Len > 256 || GV->use_empty()) return false;
-  if (M.getDataLayout().getAllocaAddrSpace() != 0) return false;
-
-  bool HasAtLeastOneCall = false;
-  for (const Use &U : GV->uses()) {
-    const auto *CI = dyn_cast<CallInst>(U.getUser());
-    if (!CI || CI->isMustTailCall() || CI->isInlineAsm()) return false;
-
-    const Function *Caller = CI->getFunction();
-    if (!Caller || !Cfg.shouldObfuscateFunction(*Caller)) return false;
-    if (!IgnoreOverrides && !Cfg.effectivePassesFor(*Caller).str) return false;
-
-    unsigned OpIdx = U.getOperandNo();
-    if (OpIdx >= CI->arg_size()) return false;
-
-    const Function *Callee = CI->getCalledFunction();
-    if (Callee && Callee->isIntrinsic()) return false;
-
-    bool SafeArg = false;
-    if (Callee && isNonCapturingStdlibName(Callee->getName())) {
-      SafeArg = true;
-    } else if (CI->doesNotCapture(OpIdx)) {
-      SafeArg = true;
-    }
-    if (!SafeArg) return false;
-    HasAtLeastOneCall = true;
-  }
-  return HasAtLeastOneCall;
 }
 
 static void classifyUsers(const Value *V, const PassConfig &Cfg, bool IgnoreOverrides,
@@ -197,6 +178,367 @@ static void classifyUsers(const Value *V, const PassConfig &Cfg, bool IgnoreOver
                     UsedByExplicitExclude);
     }
   }
+}
+
+static bool extractGepLinearStep(const GEPOperator *GEP, const DataLayout &DL,
+                                 uint64_t ElemStride, Value *&DynIdxInOut,
+                                 int64_t &ConstBytesInOut) {
+  for (gep_type_iterator GTI = gep_type_begin(GEP), GTE = gep_type_end(GEP); GTI != GTE; ++GTI) {
+    Value *IdxV = GTI.getOperand();
+    if (StructType *ST = GTI.getStructTypeOrNull()) {
+      auto *CI = dyn_cast<ConstantInt>(IdxV);
+      if (!CI) return false;
+      uint64_t FieldOff = 0;
+      if (!extractFixedSizeVal(DL.getStructLayout(ST)->getElementOffset(CI->getZExtValue()),
+                               FieldOff)) {
+        return false;
+      }
+      ConstBytesInOut += static_cast<int64_t>(FieldOff);
+    } else {
+      uint64_t Step = 0;
+      if (!extractFixedSizeVal(DL.getTypeAllocSize(GTI.getIndexedType()), Step)) return false;
+      if (auto *CI = dyn_cast<ConstantInt>(IdxV)) {
+        ConstBytesInOut += CI->getSExtValue() * static_cast<int64_t>(Step);
+      } else {
+        if (DynIdxInOut != nullptr) return false;
+        if (Step == ElemStride) {
+          DynIdxInOut = IdxV;
+        } else if (Step == 1 && ElemStride == 2) {
+          if (auto *BO = dyn_cast<BinaryOperator>(IdxV)) {
+            if (BO->getOpcode() == Instruction::Shl) {
+              if (auto *ShC = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+                if (ShC->getZExtValue() == 1) {
+                  DynIdxInOut = BO->getOperand(0);
+                  continue;
+                }
+              }
+            }
+          }
+          return false;
+        } else {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+static bool analyzePerLoadMode(GlobalVariable *GV, const Module &M, const PassConfig &Cfg,
+                               bool IgnoreOverrides, uint64_t NumElems, Type *ElemTy,
+                               std::vector<PerLoadSite> &OutLoads,
+                               std::vector<Instruction *> &OutCleanup) {
+  if (NumElems < 2 || NumElems > 1024 || GV->use_empty()) return false;
+  const DataLayout &DL = M.getDataLayout();
+  uint64_t ElemStride = 0;
+  if (!extractFixedSizeVal(DL.getTypeAllocSize(ElemTy), ElemStride) || ElemStride == 0)
+    return false;
+
+  struct WorkItem {
+    Value *Val;
+    Value *DynIdx;
+    int64_t ConstBytes;
+  };
+
+  SmallVector<WorkItem, 32> Worklist;
+  SmallPtrSet<Value *, 32> Seen;
+  Worklist.push_back({GV, nullptr, 0});
+  Seen.insert(GV);
+
+  while (!Worklist.empty()) {
+    WorkItem Cur = Worklist.pop_back_val();
+    for (User *U : Cur.Val->users()) {
+      if (auto *LI = dyn_cast<LoadInst>(U)) {
+        Function *Fn = LI->getFunction();
+        if (!Fn || !Cfg.shouldObfuscateFunction(*Fn)) return false;
+        if (!IgnoreOverrides && !Cfg.effectivePassesFor(*Fn).str) return false;
+        if (LI->getType() != ElemTy || LI->isAtomic()) return false;
+        if (Cur.ConstBytes < 0 || (Cur.ConstBytes % static_cast<int64_t>(ElemStride)) != 0)
+          return false;
+        int64_t ElemOff = Cur.ConstBytes / static_cast<int64_t>(ElemStride);
+        if (!Cur.DynIdx && (ElemOff < 0 || static_cast<uint64_t>(ElemOff) >= NumElems))
+          return false;
+        OutLoads.push_back({LI, Cur.DynIdx, ElemOff});
+      } else if (auto *GEP = dyn_cast<GEPOperator>(U)) {
+        if (auto *I = dyn_cast<Instruction>(GEP)) {
+          Function *Fn = I->getFunction();
+          if (!Fn || !Cfg.shouldObfuscateFunction(*Fn)) return false;
+          if (!IgnoreOverrides && !Cfg.effectivePassesFor(*Fn).str) return false;
+        }
+        Value *NextDyn = Cur.DynIdx;
+        int64_t NextOff = Cur.ConstBytes;
+        if (!extractGepLinearStep(GEP, DL, ElemStride, NextDyn, NextOff)) return false;
+        if (Seen.insert(GEP).second) {
+          if (auto *I = dyn_cast<Instruction>(GEP)) OutCleanup.push_back(I);
+          Worklist.push_back({GEP, NextDyn, NextOff});
+        }
+      } else if (auto *BC = dyn_cast<BitCastOperator>(U)) {
+        if (auto *I = dyn_cast<Instruction>(BC)) {
+          Function *Fn = I->getFunction();
+          if (!Fn || !Cfg.shouldObfuscateFunction(*Fn)) return false;
+          if (!IgnoreOverrides && !Cfg.effectivePassesFor(*Fn).str) return false;
+        }
+        if (Seen.insert(BC).second) {
+          if (auto *I = dyn_cast<Instruction>(BC)) OutCleanup.push_back(I);
+          Worklist.push_back({BC, Cur.DynIdx, Cur.ConstBytes});
+        }
+      } else {
+        return false;
+      }
+    }
+  }
+  return !OutLoads.empty();
+}
+
+struct FunctionStackPlan {
+  Function *Fn = nullptr;
+  bool DirectCallsOnly = true;
+  std::vector<CallInst *> DirectCalls;
+};
+
+static bool analyzeNonEscapingStackUses(GlobalVariable *GV, const Module &M, const PassConfig &Cfg,
+                                        bool IgnoreOverrides, uint64_t ByteLen,
+                                        std::vector<FunctionStackPlan> &OutPlans) {
+  if (!Cfg.stackStrings || ByteLen > 1024 || GV->use_empty()) return false;
+  if (M.getDataLayout().getAllocaAddrSpace() != 0) return false;
+
+  SmallVector<const Use *, 64> Worklist;
+  SmallPtrSet<const Value *, 32> DerivedSet;
+  SmallVector<const ICmpInst *, 16> PtrCmps;
+  DenseMap<Function *, FunctionStackPlan> Plans;
+  SmallVector<Function *, 8> FnOrder;
+
+  DerivedSet.insert(GV);
+  for (const Use &U : GV->uses()) {
+    Worklist.push_back(&U);
+  }
+
+  auto registerFn = [&](Function *Fn) -> FunctionStackPlan * {
+    if (!Fn || !Cfg.shouldObfuscateFunction(*Fn)) return nullptr;
+    if (!IgnoreOverrides && !Cfg.effectivePassesFor(*Fn).str) return nullptr;
+    if (Fn->isPresplitCoroutine() || Fn->hasFnAttribute(Attribute::Naked)) return nullptr;
+    auto It = Plans.find(Fn);
+    if (It == Plans.end()) {
+      FnOrder.push_back(Fn);
+      auto &Plan = Plans[Fn];
+      Plan.Fn = Fn;
+      return &Plan;
+    }
+    return &It->second;
+  };
+
+  while (!Worklist.empty()) {
+    const Use *U = Worklist.pop_back_val();
+    const User *Usr = U->getUser();
+
+    if (auto *CE = dyn_cast<ConstantExpr>(Usr)) {
+      unsigned Op = CE->getOpcode();
+      if (Op != Instruction::GetElementPtr && Op != Instruction::BitCast) return false;
+      if (DerivedSet.insert(CE).second) {
+        for (const Use &CU : CE->uses()) {
+          Worklist.push_back(&CU);
+        }
+      }
+      continue;
+    }
+
+    auto *I = dyn_cast<Instruction>(Usr);
+    if (!I) return false;
+
+    Function *Fn = const_cast<Function *>(I->getFunction());
+    FunctionStackPlan *Plan = registerFn(Fn);
+    if (!Plan) return false;
+
+    if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) || isa<FreezeInst>(I)) {
+      Plan->DirectCallsOnly = false;
+      if (DerivedSet.insert(I).second) {
+        for (const Use &IU : I->uses()) Worklist.push_back(&IU);
+      }
+    } else if (isa<PHINode>(I)) {
+      if (isa<ConstantExpr>(U->get())) return false;
+      Plan->DirectCallsOnly = false;
+      if (DerivedSet.insert(I).second) {
+        for (const Use &IU : I->uses()) Worklist.push_back(&IU);
+      }
+    } else if (auto *SI = dyn_cast<SelectInst>(I)) {
+      if (U->getOperandNo() == 0) return false;
+      Plan->DirectCallsOnly = false;
+      if (DerivedSet.insert(SI).second) {
+        for (const Use &IU : SI->uses()) Worklist.push_back(&IU);
+      }
+    } else if (isa<LoadInst>(I)) {
+      Plan->DirectCallsOnly = false;
+    } else if (auto *Cmp = dyn_cast<ICmpInst>(I)) {
+      Plan->DirectCallsOnly = false;
+      PtrCmps.push_back(Cmp);
+    } else if (isa<MemTransferInst>(I)) {
+      if (U->getOperandNo() != 1) return false;
+      Plan->DirectCallsOnly = false;
+    } else if (auto *CI = dyn_cast<CallInst>(I)) {
+      if (CI->isMustTailCall() || CI->isInlineAsm()) return false;
+      unsigned OpIdx = U->getOperandNo();
+      if (OpIdx >= CI->arg_size()) return false;
+      const Function *Callee = CI->getCalledFunction();
+      if (Callee && Callee->isIntrinsic()) {
+        auto ID = Callee->getIntrinsicID();
+        if (ID != Intrinsic::lifetime_start && ID != Intrinsic::lifetime_end &&
+            ID != Intrinsic::invariant_start && ID != Intrinsic::objectsize) {
+          return false;
+        }
+        Plan->DirectCallsOnly = false;
+      } else {
+        bool SafeArg = CI->doesNotCapture(OpIdx) ||
+                       (Callee && isNonCapturingStdlibName(Callee->getName()));
+        if (!SafeArg) return false;
+        if (U->get() == GV) {
+          if (std::find(Plan->DirectCalls.begin(), Plan->DirectCalls.end(),
+                        const_cast<CallInst *>(CI)) == Plan->DirectCalls.end()) {
+            Plan->DirectCalls.push_back(const_cast<CallInst *>(CI));
+          }
+        } else {
+          Plan->DirectCallsOnly = false;
+        }
+      }
+    } else {
+      return false;
+    }
+  }
+
+  for (const ICmpInst *Cmp : PtrCmps) {
+    const Value *Op0 = Cmp->getOperand(0);
+    const Value *Op1 = Cmp->getOperand(1);
+    bool Ok0 = DerivedSet.count(Op0) || isa<ConstantPointerNull>(Op0);
+    bool Ok1 = DerivedSet.count(Op1) || isa<ConstantPointerNull>(Op1);
+    if (!Ok0 || !Ok1) return false;
+  }
+
+  if (FnOrder.empty()) return false;
+  for (Function *Fn : FnOrder) {
+    OutPlans.push_back(std::move(Plans[Fn]));
+  }
+  return true;
+}
+
+static Value *materializeConstExprWithBuf(ConstantExpr *CE, GlobalVariable *GV, Value *Buf,
+                                          Instruction *InsertBefore) {
+  SmallVector<Value *, 8> NewOps;
+  for (unsigned i = 0; i < CE->getNumOperands(); ++i) {
+    Value *Op = CE->getOperand(i);
+    if (Op == GV) {
+      NewOps.push_back(Buf);
+    } else if (auto *SubCE = dyn_cast<ConstantExpr>(Op)) {
+      NewOps.push_back(materializeConstExprWithBuf(SubCE, GV, Buf, InsertBefore));
+    } else {
+      NewOps.push_back(Op);
+    }
+  }
+  IRBuilder<> B(InsertBefore);
+  if (auto *GEP = dyn_cast<GEPOperator>(CE)) {
+    SmallVector<Value *, 8> Idxs(NewOps.begin() + 1, NewOps.end());
+    return GEP->isInBounds()
+               ? B.CreateInBoundsGEP(GEP->getSourceElementType(), NewOps[0], Idxs, "kw.sb.gep")
+               : B.CreateGEP(GEP->getSourceElementType(), NewOps[0], Idxs, "kw.sb.gep");
+  }
+  if (CE->getOpcode() == Instruction::BitCast) {
+    return B.CreateBitCast(NewOps[0], CE->getType(), "kw.sb.bc");
+  }
+  return Buf;
+}
+
+static void emitInlineDecryptLoop(Instruction *InsertBefore, Module &M, Value *DstBuf,
+                                  GlobalVariable *SrcGV, uint64_t ByteLen, uint64_t Key0,
+                                  uint64_t Step, unsigned PoolSlot, RuntimeKeyPool &Pool,
+                                  const StringCipherSpec &Spec) {
+  LLVMContext &Ctx = M.getContext();
+  Type *I8 = Type::getInt8Ty(Ctx);
+  Type *I64 = Type::getInt64Ty(Ctx);
+
+  BasicBlock *PreBB = InsertBefore->getParent();
+  Function *Fn = PreBB->getParent();
+  BasicBlock *ContBB = PreBB->splitBasicBlock(InsertBefore, "kw.sdec.cont");
+  BasicBlock *LoopHdr = BasicBlock::Create(Ctx, "kw.sdec.hdr", Fn, ContBB);
+  BasicBlock *LoopBody = BasicBlock::Create(Ctx, "kw.sdec.body", Fn, ContBB);
+
+  PreBB->getTerminator()->eraseFromParent();
+  IRBuilder<> PB(PreBB);
+  uint64_t PoolVal = Pool.Values[PoolSlot];
+  Value *KeyPool = loadKeyPoolSlot(PB, M, Pool, PoolSlot, "kw.sd.kp");
+  Value *InitKey = PB.CreateXor(KeyPool, ConstantInt::get(I64, Key0 ^ PoolVal), "kw.sd.k0");
+  Value *StepVal = PB.CreateXor(KeyPool, ConstantInt::get(I64, Step ^ PoolVal), "kw.sd.st");
+  PB.CreateBr(LoopHdr);
+
+  IRBuilder<> HB(LoopHdr);
+  PHINode *IdxPhi = HB.CreatePHI(I64, 2, "kw.sd.i");
+  PHINode *StPhi = HB.CreatePHI(I64, 2, "kw.sd.s");
+  IdxPhi->addIncoming(ConstantInt::get(I64, 0), PreBB);
+  StPhi->addIncoming(InitKey, PreBB);
+  HB.CreateCondBr(HB.CreateICmpULT(IdxPhi, ConstantInt::get(I64, ByteLen), "kw.sd.c"), LoopBody,
+                  ContBB);
+
+  IRBuilder<> BB(LoopBody);
+  Value *M0 =
+      BB.CreateXor(StPhi, BB.CreateLShr(StPhi, ConstantInt::get(I64, Spec.shiftA), "s1"), "m0");
+  Value *M1 =
+      BB.CreateXor(M0, BB.CreateLShr(StPhi, ConstantInt::get(I64, Spec.shiftB), "s2"), "m1");
+  Value *IdxMix = BB.CreateMul(IdxPhi, ConstantInt::get(I64, Spec.idxMul), "im");
+  Value *Mask = BB.CreateTrunc(BB.CreateAdd(M1, IdxMix, "m2"), I8, "mask");
+
+  Value *SrcPtr = BB.CreateInBoundsGEP(I8, SrcGV, IdxPhi, "sp");
+  Value *DstPtr = BB.CreateInBoundsGEP(I8, DstBuf, IdxPhi, "dp");
+  LoadInst *Cur = BB.CreateLoad(I8, SrcPtr, true, "cur");
+  BB.CreateStore(BB.CreateXor(Cur, Mask, "dec"), DstPtr, true);
+
+  Value *StNext = emitAdvanceStringCipher(BB, StPhi, StepVal, Spec);
+  Value *IdxNext = BB.CreateAdd(IdxPhi, ConstantInt::get(I64, 1), "i.next");
+  IdxPhi->addIncoming(IdxNext, LoopBody);
+  StPhi->addIncoming(StNext, LoopBody);
+  BB.CreateBr(LoopHdr);
+}
+
+static void emitInlineNoiseWipeLoop(Instruction *InsertBefore, Module &M, Value *Buf,
+                                    uint64_t ByteLen, unsigned PoolSlot, RuntimeKeyPool &Pool,
+                                    std::mt19937_64 &rng) {
+  LLVMContext &Ctx = M.getContext();
+  Type *I8 = Type::getInt8Ty(Ctx);
+  Type *I64 = Type::getInt64Ty(Ctx);
+
+  BasicBlock *PreBB = InsertBefore->getParent();
+  Function *Fn = PreBB->getParent();
+  BasicBlock *ContBB = PreBB->splitBasicBlock(InsertBefore, "kw.swipe.cont");
+  BasicBlock *LoopHdr = BasicBlock::Create(Ctx, "kw.swipe.hdr", Fn, ContBB);
+  BasicBlock *LoopBody = BasicBlock::Create(Ctx, "kw.swipe.body", Fn, ContBB);
+
+  uint64_t WipeSeed = nextRand(rng) | 1ULL;
+  uint64_t WipeMul = (nextRand(rng) ^ 0xBF58476D1CE4E5B9ULL) | 1ULL;
+  uint64_t WipeAdd = (nextRand(rng) ^ 0x9E3779B97F4A7C15ULL) | 1ULL;
+
+  PreBB->getTerminator()->eraseFromParent();
+  IRBuilder<> PB(PreBB);
+  Value *KeyPool = loadKeyPoolSlot(PB, M, Pool, PoolSlot, "kw.sw.kp");
+  Value *InitNoise = PB.CreateXor(KeyPool, ConstantInt::get(I64, WipeSeed), "kw.sw.s0");
+  PB.CreateBr(LoopHdr);
+
+  IRBuilder<> HB(LoopHdr);
+  PHINode *IdxPhi = HB.CreatePHI(I64, 2, "kw.sw.i");
+  PHINode *PrngPhi = HB.CreatePHI(I64, 2, "kw.sw.r");
+  IdxPhi->addIncoming(ConstantInt::get(I64, 0), PreBB);
+  PrngPhi->addIncoming(InitNoise, PreBB);
+  HB.CreateCondBr(HB.CreateICmpULT(IdxPhi, ConstantInt::get(I64, ByteLen), "kw.sw.c"), LoopBody,
+                  ContBB);
+
+  IRBuilder<> BB(LoopBody);
+  Value *Prod = BB.CreateMul(PrngPhi, ConstantInt::get(I64, WipeMul), "kw.sw.m");
+  Value *NextR = BB.CreateAdd(
+      BB.CreateXor(Prod, BB.CreateLShr(Prod, ConstantInt::get(I64, 13), "kw.sw.sh"), "kw.sw.x"),
+      ConstantInt::get(I64, WipeAdd), "kw.sw.rn");
+  Value *NoiseByte = BB.CreateTrunc(NextR, I8, "kw.sw.b");
+  Value *Ptr = BB.CreateInBoundsGEP(I8, Buf, IdxPhi, "kw.sw.p");
+  BB.CreateStore(NoiseByte, Ptr, true);
+
+  Value *IdxNext = BB.CreateAdd(IdxPhi, ConstantInt::get(I64, 1), "kw.sw.in");
+  IdxPhi->addIncoming(IdxNext, LoopBody);
+  PrngPhi->addIncoming(NextR, LoopBody);
+  BB.CreateBr(LoopHdr);
 }
 
 static Function *createInPlaceDecryptHelper(Module &M, StringRef Suffix,
@@ -256,121 +598,95 @@ static Function *createInPlaceDecryptHelper(Module &M, StringRef Suffix,
   return Fn;
 }
 
-static Function *createCopyDecryptHelper(Module &M, StringRef Suffix,
-                                         const StringCipherSpec &Spec) {
-  LLVMContext &Ctx = M.getContext();
-  Type *VoidTy = Type::getVoidTy(Ctx);
-  Type *PtrTy = PointerType::getUnqual(Ctx);
-  Type *I8 = Type::getInt8Ty(Ctx);
-  Type *I64 = Type::getInt64Ty(Ctx);
+static void replaceGlobalUsesInFunction(Function *Fn, GlobalVariable *GV, Value *Buf) {
+  SmallVector<Instruction *, 32> ToRewrite;
+  for (BasicBlock &BB : *Fn) {
+    for (Instruction &I : BB) {
+      for (unsigned i = 0; i < I.getNumOperands(); ++i) {
+        Value *Op = I.getOperand(i);
+        if (Op == GV) {
+          ToRewrite.push_back(&I);
+          break;
+        }
+        if (auto *CE = dyn_cast<ConstantExpr>(Op)) {
+          SmallVector<const Constant *, 8> Stack;
+          SmallPtrSet<const Constant *, 8> Vis;
+          Stack.push_back(CE);
+          bool MentionsGV = false;
+          while (!Stack.empty()) {
+            const Constant *C = Stack.pop_back_val();
+            if (!Vis.insert(C).second) continue;
+            if (C == GV) {
+              MentionsGV = true;
+              break;
+            }
+            for (const Use &CU : C->operands()) {
+              if (auto *Sub = dyn_cast<Constant>(CU.get())) Stack.push_back(Sub);
+            }
+          }
+          if (MentionsGV) {
+            ToRewrite.push_back(&I);
+            break;
+          }
+        }
+      }
+    }
+  }
 
-  FunctionType *FTy = FunctionType::get(VoidTy, {PtrTy, PtrTy, I64, I64, I64}, false);
-  Function *Fn = Function::Create(FTy, GlobalValue::InternalLinkage,
-                                  ("__kiwi_str_stack_dec_" + Suffix).str(), &M);
-  Fn->addFnAttr(Attribute::NoInline);
-
-  auto ArgIt = Fn->arg_begin();
-  Argument *DstArg = &*ArgIt++;
-  Argument *SrcArg = &*ArgIt++;
-  Argument *LenArg = &*ArgIt++;
-  Argument *KeyArg = &*ArgIt++;
-  Argument *StepArg = &*ArgIt++;
-
-  BasicBlock *EntryBB = BasicBlock::Create(Ctx, "entry", Fn);
-  BasicBlock *LoopHdr = BasicBlock::Create(Ctx, "loop.hdr", Fn);
-  BasicBlock *LoopBody = BasicBlock::Create(Ctx, "loop.body", Fn);
-  BasicBlock *ExitBB = BasicBlock::Create(Ctx, "exit", Fn);
-
-  IRBuilder<> EB(EntryBB);
-  EB.CreateBr(LoopHdr);
-
-  IRBuilder<> HB(LoopHdr);
-  PHINode *IdxPhi = HB.CreatePHI(I64, 2, "i");
-  PHINode *StPhi = HB.CreatePHI(I64, 2, "st");
-  IdxPhi->addIncoming(ConstantInt::get(I64, 0), EntryBB);
-  StPhi->addIncoming(KeyArg, EntryBB);
-  HB.CreateCondBr(HB.CreateICmpULT(IdxPhi, LenArg, "cond"), LoopBody, ExitBB);
-
-  IRBuilder<> BB(LoopBody);
-  Value *M0 =
-      BB.CreateXor(StPhi, BB.CreateLShr(StPhi, ConstantInt::get(I64, Spec.shiftA), "s1"), "m0");
-  Value *M1 =
-      BB.CreateXor(M0, BB.CreateLShr(StPhi, ConstantInt::get(I64, Spec.shiftB), "s2"), "m1");
-  Value *IdxMix = BB.CreateMul(IdxPhi, ConstantInt::get(I64, Spec.idxMul), "im");
-  Value *Mask = BB.CreateTrunc(BB.CreateAdd(M1, IdxMix, "m2"), I8, "mask");
-
-  Value *SrcPtr = BB.CreateInBoundsGEP(I8, SrcArg, IdxPhi, "sp");
-  Value *DstPtr = BB.CreateInBoundsGEP(I8, DstArg, IdxPhi, "dp");
-  LoadInst *Cur = BB.CreateLoad(I8, SrcPtr, true, "cur");
-  BB.CreateStore(BB.CreateXor(Cur, Mask, "dec"), DstPtr, true);
-
-  Value *StNext = emitAdvanceStringCipher(BB, StPhi, StepArg, Spec);
-  Value *IdxNext = BB.CreateAdd(IdxPhi, ConstantInt::get(I64, 1), "i.next");
-  IdxPhi->addIncoming(IdxNext, LoopBody);
-  StPhi->addIncoming(StNext, LoopBody);
-  BB.CreateBr(LoopHdr);
-
-  IRBuilder<> XB(ExitBB);
-  XB.CreateRetVoid();
-  return Fn;
-}
-
-static Function *createWipeHelper(Module &M, StringRef Suffix) {
-  LLVMContext &Ctx = M.getContext();
-  Type *VoidTy = Type::getVoidTy(Ctx);
-  Type *PtrTy = PointerType::getUnqual(Ctx);
-  Type *I8 = Type::getInt8Ty(Ctx);
-  Type *I64 = Type::getInt64Ty(Ctx);
-
-  FunctionType *FTy = FunctionType::get(VoidTy, {PtrTy, I64}, false);
-  Function *Fn = Function::Create(FTy, GlobalValue::InternalLinkage,
-                                  ("__kiwi_str_wipe_" + Suffix).str(), &M);
-  Fn->addFnAttr(Attribute::NoInline);
-  Fn->addFnAttr("kiwi.obfuscated");
-
-  auto ArgIt = Fn->arg_begin();
-  Argument *BufArg = &*ArgIt++;
-  Argument *LenArg = &*ArgIt++;
-
-  BasicBlock *EntryBB = BasicBlock::Create(Ctx, "entry", Fn);
-  BasicBlock *LoopHdr = BasicBlock::Create(Ctx, "loop.hdr", Fn);
-  BasicBlock *LoopBody = BasicBlock::Create(Ctx, "loop.body", Fn);
-  BasicBlock *ExitBB = BasicBlock::Create(Ctx, "exit", Fn);
-
-  IRBuilder<> EB(EntryBB);
-  EB.CreateBr(LoopHdr);
-
-  IRBuilder<> HB(LoopHdr);
-  PHINode *IdxPhi = HB.CreatePHI(I64, 2, "i");
-  IdxPhi->addIncoming(ConstantInt::get(I64, 0), EntryBB);
-  HB.CreateCondBr(HB.CreateICmpULT(IdxPhi, LenArg, "cond"), LoopBody, ExitBB);
-
-  IRBuilder<> BB(LoopBody);
-  Value *Ptr = BB.CreateInBoundsGEP(I8, BufArg, IdxPhi, "wp");
-  BB.CreateStore(ConstantInt::get(I8, 0), Ptr, true);
-  Value *IdxNext = BB.CreateAdd(IdxPhi, ConstantInt::get(I64, 1), "i.next");
-  IdxPhi->addIncoming(IdxNext, LoopBody);
-  BB.CreateBr(LoopHdr);
-
-  IRBuilder<> XB(ExitBB);
-  XB.CreateRetVoid();
-  return Fn;
+  for (Instruction *I : ToRewrite) {
+    for (unsigned i = 0; i < I->getNumOperands(); ++i) {
+      Value *Op = I->getOperand(i);
+      if (Op == GV) {
+        I->setOperand(i, Buf);
+      } else if (auto *CE = dyn_cast<ConstantExpr>(Op)) {
+        SmallVector<const Constant *, 8> Stack;
+        SmallPtrSet<const Constant *, 8> Vis;
+        Stack.push_back(CE);
+        bool MentionsGV = false;
+        while (!Stack.empty()) {
+          const Constant *C = Stack.pop_back_val();
+          if (!Vis.insert(C).second) continue;
+          if (C == GV) {
+            MentionsGV = true;
+            break;
+          }
+          for (const Use &CU : C->operands()) {
+            if (auto *Sub = dyn_cast<Constant>(CU.get())) Stack.push_back(Sub);
+          }
+        }
+        if (MentionsGV) {
+          Value *Mat = materializeConstExprWithBuf(CE, GV, Buf, I);
+          I->setOperand(i, Mat);
+        }
+      }
+    }
+  }
 }
 
 }
 
 StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg,
-                                        bool IgnoreFunctionOverrides,
-                                        std::vector<RuntimeKeySlot> &KeySlots,
+                                        bool IgnoreFunctionOverrides, RuntimeKeyPool &Pool,
                                         std::mt19937_64 &rng) {
   LLVMContext &Ctx = M.getContext();
-  std::vector<StringTarget> StackTargets;
-  std::vector<StringTarget> CtorTargets;
+  Type *VoidTy = Type::getVoidTy(Ctx);
+  Type *I8 = Type::getInt8Ty(Ctx);
+  Type *I16 = Type::getInt16Ty(Ctx);
+  Type *I64 = Type::getInt64Ty(Ctx);
+
+  StringEncryptResult Result{};
+  std::vector<CtorStringTarget> CtorTargets;
   std::string Suffix = toHex64(nextRand(rng));
-  StringCipherSpec Spec = makeCipherSpec(rng);
+  StringCipherSpec CtorSpec = makeCipherSpec(rng);
   unsigned RenamedIdx = 0;
 
+  std::vector<GlobalVariable *> CandidateGVs;
   for (GlobalVariable &GV : M.globals()) {
+    CandidateGVs.push_back(&GV);
+  }
+
+  for (GlobalVariable *GVPtr : CandidateGVs) {
+    GlobalVariable &GV = *GVPtr;
     if (!GV.hasInitializer() || !GV.isConstant()) continue;
     if (!GV.hasLocalLinkage()) continue;
     if (GV.hasSection() || GV.hasComdat() || GV.isThreadLocal() || GV.isExternallyInitialized())
@@ -456,21 +772,112 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg,
       }
     }
 
+    ensureRuntimeKeyPool(M, Pool, rng);
+    unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+    uint64_t PoolKey = Pool.Values[PoolSlot];
+
+    Type *ElemTy = (Kind == StringKind::Utf16CString) ? I16 : I8;
+    uint64_t ElemBytes = (Kind == StringKind::Utf16CString) ? 2ULL : 1ULL;
+    uint64_t NumElems = static_cast<uint64_t>(RawBytes.size()) / ElemBytes;
+
+    std::vector<PerLoadSite> LoadSites;
+    std::vector<Instruction *> CleanupInsts;
+    if (Cfg.stackStrings &&
+        analyzePerLoadMode(&GV, M, Cfg, IgnoreFunctionOverrides, NumElems, ElemTy, LoadSites,
+                           CleanupInsts)) {
+      uint64_t PermP = pickCoprime(NumElems, rng);
+      uint64_t PermOff = nextRand(rng) % NumElems;
+      uint64_t Salt64 = nextRand(rng) | 1ULL;
+      uint64_t IdxMul = (nextRand(rng) ^ 0x9E3779B97F4A7C15ULL) | 1ULL;
+
+      if (Kind == StringKind::Utf16CString) {
+        std::vector<uint16_t> Plain16(NumElems);
+        std::memcpy(Plain16.data(), RawBytes.data(), RawBytes.size());
+        std::vector<uint16_t> Enc16(NumElems, 0);
+        for (uint64_t i = 0; i < NumElems; ++i) {
+          uint64_t Slot = (i * PermP + PermOff) % NumElems;
+          uint64_t H = (PoolKey ^ Salt64) + (i * IdxMul);
+          H ^= (H >> 17);
+          Enc16[Slot] = static_cast<uint16_t>(Plain16[i] ^ (H & 0xFFFFu));
+        }
+        GV.setInitializer(ConstantDataArray::get(Ctx, ArrayRef<uint16_t>(Enc16)));
+      } else {
+        std::vector<uint8_t> Enc8(NumElems, 0);
+        for (uint64_t i = 0; i < NumElems; ++i) {
+          uint64_t Slot = (i * PermP + PermOff) % NumElems;
+          uint64_t H = (PoolKey ^ Salt64) + (i * IdxMul);
+          H ^= (H >> 17);
+          Enc8[Slot] = static_cast<uint8_t>(static_cast<uint8_t>(RawBytes[i]) ^ (H & 0xFFu));
+        }
+        if (Kind == StringKind::PackedStructString) {
+          Constant *EncArr = ConstantDataArray::get(Ctx, ArrayRef<uint8_t>(Enc8));
+          GV.setInitializer(ConstantStruct::get(PackedStructTy, {EncArr}));
+        } else {
+          GV.setInitializer(ConstantDataArray::get(Ctx, ArrayRef<uint8_t>(Enc8)));
+        }
+      }
+
+      GV.setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+      GV.setName("kw.str.p." + Suffix.substr(0, 8) + "." + std::to_string(RenamedIdx++));
+
+      for (const PerLoadSite &Site : LoadSites) {
+        IRBuilder<> B(Site.LI);
+        Value *Idx64 = nullptr;
+        if (Site.DynIdx) {
+          Idx64 = B.CreateSExtOrTrunc(Site.DynIdx, I64, "kw.sp.i");
+          if (Site.ConstElemIdx != 0) {
+            Idx64 = B.CreateAdd(Idx64, ConstantInt::get(I64, Site.ConstElemIdx), "kw.sp.io");
+          }
+        } else {
+          Idx64 = ConstantInt::get(I64, Site.ConstElemIdx);
+        }
+        Value *PermIdx = B.CreateURem(
+            B.CreateAdd(B.CreateMul(Idx64, ConstantInt::get(I64, PermP), "kw.sp.pm"),
+                        ConstantInt::get(I64, PermOff), "kw.sp.po"),
+            ConstantInt::get(I64, NumElems), "kw.sp.pi");
+        Value *ElemPtr = B.CreateInBoundsGEP(ElemTy, &GV, PermIdx, "kw.sp.ptr");
+        LoadInst *EncVal = B.CreateLoad(ElemTy, ElemPtr, Site.LI->isVolatile(), "kw.sp.enc");
+        EncVal->setAlignment(Site.LI->getAlign());
+
+        Value *Key64 = loadKeyPoolSlot(B, M, Pool, PoolSlot, "kw.sp.k");
+        Value *H = B.CreateAdd(B.CreateXor(Key64, ConstantInt::get(I64, Salt64), "kw.sp.ks"),
+                               B.CreateMul(Idx64, ConstantInt::get(I64, IdxMul), "kw.sp.im"),
+                               "kw.sp.h");
+        Value *H2 = B.CreateXor(H, B.CreateLShr(H, ConstantInt::get(I64, 17), "kw.sp.hs"),
+                                "kw.sp.h2");
+        Value *Mask = B.CreateTrunc(H2, ElemTy, "kw.sp.m");
+        Value *Dec = B.CreateXor(EncVal, Mask, "kw.sp.dec");
+
+        Site.LI->replaceAllUsesWith(Dec);
+        Site.LI->eraseFromParent();
+      }
+
+      for (auto It = CleanupInsts.rbegin(); It != CleanupInsts.rend(); ++It) {
+        if ((*It)->use_empty()) {
+          (*It)->eraseFromParent();
+        }
+      }
+      ++Result.perLoadEncrypted;
+      continue;
+    }
+
+    std::vector<FunctionStackPlan> StackPlans;
+    bool UseStack = analyzeNonEscapingStackUses(&GV, M, Cfg, IgnoreFunctionOverrides,
+                                                static_cast<uint64_t>(RawBytes.size()), StackPlans);
+
+    StringCipherSpec SiteSpec = UseStack ? makeCipherSpec(rng) : CtorSpec;
     uint64_t Key0 = nextRand(rng) | 1ULL;
     uint64_t Step = (nextRand(rng) | 1ULL) ^ 0x9E3779B97F4A7C15ULL;
 
     std::vector<uint8_t> Enc(RawBytes.size());
     uint64_t State = Key0;
     for (size_t i = 0; i < RawBytes.size(); ++i) {
-      uint64_t RawMask = (State ^ (State >> Spec.shiftA) ^ (State >> Spec.shiftB)) +
-                         (static_cast<uint64_t>(i) * Spec.idxMul);
+      uint64_t RawMask = (State ^ (State >> SiteSpec.shiftA) ^ (State >> SiteSpec.shiftB)) +
+                         (static_cast<uint64_t>(i) * SiteSpec.idxMul);
       uint8_t Mask = static_cast<uint8_t>(RawMask & 0xFFu);
       Enc[i] = static_cast<uint8_t>(RawBytes[i]) ^ Mask;
-      State = advanceStringCipher(State, Step, Spec);
+      State = advanceStringCipher(State, Step, SiteSpec);
     }
-
-    bool UseStack = canUseStackDecryption(&GV, M, Cfg, IgnoreFunctionOverrides,
-                                          static_cast<uint64_t>(RawBytes.size()), Kind);
 
     if (Kind == StringKind::Utf16CString) {
       std::vector<uint16_t> Enc16(Enc.size() / 2);
@@ -487,85 +894,90 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg,
     GV.setName("kw.str." + Suffix.substr(0, 8) + "." + std::to_string(RenamedIdx++));
 
     if (UseStack) {
-      StackTargets.push_back({&GV, static_cast<uint64_t>(RawBytes.size()), Key0, Step});
-    } else {
-      GV.setConstant(false);
-      CtorTargets.push_back({&GV, static_cast<uint64_t>(RawBytes.size()), Key0, Step});
-    }
-  }
+      ArrayType *BufTy = ArrayType::get(I8, RawBytes.size());
+      Align ReqAlign = std::max(Align(16), GV.getAlign().valueOrOne());
 
-  StringEncryptResult Result{};
-  if (StackTargets.empty() && CtorTargets.empty()) return Result;
-
-  Type *VoidTy = Type::getVoidTy(Ctx);
-  Type *I8 = Type::getInt8Ty(Ctx);
-  Type *I64 = Type::getInt64Ty(Ctx);
-
-  uint64_t MasterKey = nextRand(rng) | 1ULL;
-  GlobalVariable *MasterGV =
-      getOrCreateRuntimeKeyGlobal(M, I64, MasterKey, "kw.llvm.str.master", KeySlots, rng);
-
-  if (!StackTargets.empty()) {
-    Function *StackDec = createCopyDecryptHelper(M, Suffix, Spec);
-    Function *WipeFn = createWipeHelper(M, Suffix);
-    Result.decryptHelpers.push_back(StackDec);
-
-    for (const StringTarget &T : StackTargets) {
-      std::vector<CallInst *> CallSites;
-      SmallPtrSet<CallInst *, 16> SeenCalls;
-      for (User *U : T.GV->users()) {
-        if (auto *CI = dyn_cast<CallInst>(U)) {
-          if (SeenCalls.insert(CI).second) {
-            CallSites.push_back(CI);
-          }
-        }
-      }
-
-      ArrayType *BufTy = ArrayType::get(I8, T.ByteLen);
-      Align ReqAlign = std::max(Align(16), T.GV->getAlign().valueOrOne());
-      for (CallInst *CI : CallSites) {
-        Function *Caller = CI->getFunction();
-        IRBuilder<> EntryB(&Caller->getEntryBlock(), Caller->getEntryBlock().getFirstInsertionPt());
+      for (FunctionStackPlan &Plan : StackPlans) {
+        Function *Fn = Plan.Fn;
+        IRBuilder<> EntryB(&Fn->getEntryBlock(), Fn->getEntryBlock().getFirstInsertionPt());
         AllocaInst *StackBuf = EntryB.CreateAlloca(BufTy, nullptr, "kw.str.buf");
         StackBuf->setAlignment(ReqAlign);
 
-        IRBuilder<> PreB(CI);
-        LoadInst *RawMaster = PreB.CreateLoad(I64, MasterGV, true, "kw.str.m");
-        Value *BarMaster = insertOpaqueBarrier(PreB, M, RawMaster, "kw.str.mb");
-        Value *KeyVal = PreB.CreateXor(BarMaster, ConstantInt::get(I64, T.Key0 ^ MasterKey), "k");
-        Value *StepVal = PreB.CreateXor(BarMaster, ConstantInt::get(I64, T.Step ^ MasterKey), "s");
-        PreB.CreateCall(StackDec,
-                        {StackBuf, T.GV, ConstantInt::get(I64, T.ByteLen), KeyVal, StepVal});
-
-        CI->setTailCallKind(CallInst::TCK_None);
-        for (unsigned idx = 0; idx < CI->arg_size(); ++idx) {
-          if (CI->getArgOperand(idx) == T.GV) {
-            CI->setArgOperand(idx, StackBuf);
+        if (Plan.DirectCallsOnly && !Plan.DirectCalls.empty()) {
+          for (CallInst *CI : Plan.DirectCalls) {
+            emitInlineDecryptLoop(CI, M, StackBuf, &GV, static_cast<uint64_t>(RawBytes.size()),
+                                  Key0, Step, PoolSlot, Pool, SiteSpec);
+            CI->setTailCallKind(CallInst::TCK_None);
+            for (unsigned idx = 0; idx < CI->arg_size(); ++idx) {
+              if (CI->getArgOperand(idx) == &GV) {
+                CI->setArgOperand(idx, StackBuf);
+              }
+            }
+            if (Instruction *NextInst = CI->getNextNode()) {
+              emitInlineNoiseWipeLoop(NextInst, M, StackBuf,
+                                      static_cast<uint64_t>(RawBytes.size()), PoolSlot, Pool, rng);
+            }
           }
-        }
+        } else {
+          replaceGlobalUsesInFunction(Fn, &GV, StackBuf);
+          for (BasicBlock &FBB : *Fn) {
+            for (Instruction &FI : FBB) {
+              if (auto *FCI = dyn_cast<CallInst>(&FI)) {
+                if (!FCI->isMustTailCall()) {
+                  FCI->setTailCallKind(CallInst::TCK_None);
+                }
+              }
+            }
+          }
 
-        if (Instruction *NextInst = CI->getNextNode()) {
-          IRBuilder<> PostB(NextInst);
-          PostB.CreateCall(WipeFn, {StackBuf, ConstantInt::get(I64, T.ByteLen)});
+          BasicBlock &Entry = Fn->getEntryBlock();
+          Instruction *DecryptPt = nullptr;
+          for (Instruction &I : Entry) {
+            if (isa<AllocaInst>(&I) || isa<PHINode>(&I)) continue;
+            DecryptPt = &I;
+            break;
+          }
+          if (DecryptPt) {
+            emitInlineDecryptLoop(DecryptPt, M, StackBuf, &GV,
+                                  static_cast<uint64_t>(RawBytes.size()), Key0, Step, PoolSlot,
+                                  Pool, SiteSpec);
+          }
+
+          std::vector<Instruction *> Exits;
+          for (BasicBlock &BB : *Fn) {
+            Instruction *T = BB.getTerminator();
+            if (isa<ReturnInst>(T) || isa<ResumeInst>(T)) {
+              Exits.push_back(T);
+            }
+          }
+          for (Instruction *ExitI : Exits) {
+            emitInlineNoiseWipeLoop(ExitI, M, StackBuf, static_cast<uint64_t>(RawBytes.size()),
+                                    PoolSlot, Pool, rng);
+          }
         }
       }
       ++Result.stackEncrypted;
+    } else {
+      GV.setConstant(false);
+      CtorTargets.push_back(
+          {&GV, static_cast<uint64_t>(RawBytes.size()), Key0, Step, PoolSlot});
     }
   }
 
   if (!CtorTargets.empty()) {
+    ensureRuntimeKeyPool(M, Pool, rng);
     auto *OnceGV = new GlobalVariable(M, I8, false, GlobalValue::InternalLinkage,
                                       ConstantInt::get(I8, 0), "kw.str.once." + Suffix);
     OnceGV->setAlignment(Align(1));
 
-    Function *DecHelper = createInPlaceDecryptHelper(M, Suffix, Spec);
+    Function *DecHelper = createInPlaceDecryptHelper(M, Suffix, CtorSpec);
     Result.decryptHelpers.push_back(DecHelper);
 
     FunctionType *InitFTy = FunctionType::get(VoidTy, false);
     Function *InitFn = Function::Create(InitFTy, GlobalValue::InternalLinkage,
                                         "__kiwi_str_init_" + Suffix, &M);
     InitFn->addFnAttr(Attribute::NoInline);
-    InitFn->addFnAttr("kiwi.obfuscated");
+    Result.decryptHelpers.push_back(InitFn);
 
     BasicBlock *EntryBB = BasicBlock::Create(Ctx, "entry", InitFn);
     BasicBlock *TryLockBB = BasicBlock::Create(Ctx, "trylock", InitFn);
@@ -588,12 +1000,11 @@ StringEncryptResult runStringEncryption(Module &M, const PassConfig &Cfg,
     TB.CreateCondBr(Won, RunBB, SpinBB);
 
     IRBuilder<> RB(RunBB);
-    LoadInst *RawMaster = RB.CreateLoad(I64, MasterGV, true, "master");
-    Value *BarMaster = insertOpaqueBarrier(RB, M, RawMaster, "master.bar");
-
-    for (const StringTarget &T : CtorTargets) {
-      Value *KeyVal = RB.CreateXor(BarMaster, ConstantInt::get(I64, T.Key0 ^ MasterKey), "k");
-      Value *StepVal = RB.CreateXor(BarMaster, ConstantInt::get(I64, T.Step ^ MasterKey), "s");
+    for (const CtorStringTarget &T : CtorTargets) {
+      uint64_t PoolVal = Pool.Values[T.PoolSlot];
+      Value *KeyPool = loadKeyPoolSlot(RB, M, Pool, T.PoolSlot, "kp");
+      Value *KeyVal = RB.CreateXor(KeyPool, ConstantInt::get(I64, T.Key0 ^ PoolVal), "k");
+      Value *StepVal = RB.CreateXor(KeyPool, ConstantInt::get(I64, T.Step ^ PoolVal), "s");
       RB.CreateCall(DecHelper, {T.GV, ConstantInt::get(I64, T.ByteLen), KeyVal, StepVal});
     }
     StoreInst *DoneSt = RB.CreateStore(ConstantInt::get(I8, 2), OnceGV);

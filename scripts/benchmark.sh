@@ -18,7 +18,7 @@ printf "%-10s %10s %8s %10s %10s %10s %8s %8s\n" \
 printf "%-10s %10s %8s %10s %10s %10s %8s %8s\n" \
   "baseline" "$BASE_SIZE" "1.00x" "-" "-" "$BASE_NS" "1.00x" "yes"
 
-for preset in light balanced standard strong; do
+for preset in light balanced standard strong max; do
   OUT="$TMPDIR/bin_${preset}"
   KOUT="$TMPDIR/kernel_${preset}"
   REP="$TMPDIR/rep_${preset}.json"

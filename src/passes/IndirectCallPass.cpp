@@ -16,10 +16,8 @@ using namespace llvm;
 
 namespace kiwi_llvm {
 
-unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets,
-                          GlobalVariable *IcallKeyGV, uint64_t IcallKeyInit,
-                          SmallPtrSetImpl<Function *> &ModifiedFns,
-                          std::mt19937_64 &rng) {
+unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets, RuntimeKeyPool &Pool,
+                          SmallPtrSetImpl<Function *> &ModifiedFns, std::mt19937_64 &rng) {
   std::vector<CallInst *> CallSites;
   SmallPtrSet<Function *, 32> CalleeSet;
   std::vector<Function *> Callees;
@@ -82,11 +80,10 @@ unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets,
   ArrayType *ArrTy = ArrayType::get(PtrTy, TableElems.size());
   Constant *ArrInit = ConstantArray::get(ArrTy, TableElems);
   std::string TableName = "kw.icall.tbl." + toHex64(nextRand(rng));
-  auto *TableGV = new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage,
-                                     ArrInit, TableName);
+  auto *TableGV =
+      new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage, ArrInit, TableName);
   TableGV->setAlignment(Align(8));
 
-  uint32_t BaseKey32 = static_cast<uint32_t>(IcallKeyInit);
   Value *Zero64 = ConstantInt::get(I64, 0);
   unsigned Rewritten = 0;
 
@@ -96,14 +93,17 @@ unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets,
     if (It == IndexMap.end()) continue;
 
     IRBuilder<> B(CI);
+    unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+    uint32_t BaseKey32 = static_cast<uint32_t>(Pool.Values[PoolSlot]);
     uint32_t SiteSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
     uint32_t EncIdx = It->second ^ (BaseKey32 + SiteSalt);
 
-    LoadInst *RawKey = B.CreateLoad(I64, IcallKeyGV, true, "kw.ic.k64");
-    Value *BarKey = insertOpaqueBarrier(B, M, RawKey, "kw.ic.kbar");
+    Value *BarKey = loadKeyPoolSlot(B, M, Pool, PoolSlot, "kw.ic.kp");
     Value *Key32 = B.CreateTrunc(BarKey, I32, "kw.ic.k32");
     Value *KeyMix = B.CreateAdd(Key32, ConstantInt::get(I32, SiteSalt), "kw.ic.kmix");
-    Value *RealIdx = B.CreateXor(ConstantInt::get(I32, EncIdx), KeyMix, "kw.ic.idx");
+    Value *EncC = ConstantInt::get(I32, EncIdx);
+    Value *RealIdx = B.CreateSub(B.CreateOr(EncC, KeyMix, "kw.ic.o"),
+                                 B.CreateAnd(EncC, KeyMix, "kw.ic.a"), "kw.ic.idx");
     Value *Idx64 = B.CreateZExt(RealIdx, I64, "kw.ic.idx64");
     Value *SlotPtr = B.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.ic.slot");
     LoadInst *FnPtr = B.CreateLoad(PtrTy, SlotPtr, "kw.ic.fn");

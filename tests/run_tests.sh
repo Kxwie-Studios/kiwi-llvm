@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
-echo "=== kiwi-llvm v1.2.0 verification suite ==="
+echo "=== kiwi-llvm v2.0.0 verification suite ==="
 echo "plugin : $PLUGIN"
 echo "clang  : $($CLANG --version | head -n 1)"
 echo "opt    : $($OPT --version | head -n 1)"
@@ -23,7 +23,7 @@ echo "opt    : $($OPT --version | head -n 1)"
 "$CLANG" -O2 -S -emit-llvm "$SCRIPT_DIR/test_suite.c" -o "$TMPDIR/c_base.ll"
 "$CLANGXX" -O2 -S -emit-llvm -std=c++17 "$SCRIPT_DIR/test_cpp.cpp" -o "$TMPDIR/cpp_base.ll"
 
-for pass in kiwi-obf kiwi-split kiwi-str kiwi-bcf kiwi-cff kiwi-ibr kiwi-icall kiwi-gep kiwi-cmp kiwi-const kiwi-mba; do
+for pass in kiwi-obf kiwi-split kiwi-str kiwi-data kiwi-merge kiwi-vm kiwi-antidecomp kiwi-bcf kiwi-cff kiwi-ibr kiwi-icall kiwi-gep kiwi-cmp kiwi-const kiwi-mba; do
   echo "[verify] opt -passes=\"verify,${pass},verify\" (C & C++)"
   KIWI_LLVM_SEED=202604 "$OPT" -load-pass-plugin="$PLUGIN" \
     -passes="verify,${pass},verify" -S "$TMPDIR/c_base.ll" -o "$TMPDIR/c_${pass}.ll"
@@ -31,24 +31,72 @@ for pass in kiwi-obf kiwi-split kiwi-str kiwi-bcf kiwi-cff kiwi-ibr kiwi-icall k
     -passes="verify,${pass},verify" -S "$TMPDIR/cpp_base.ll" -o "$TMPDIR/cpp_${pass}.ll"
 done
 
-grep -q "kw.cff.dispatch" "$TMPDIR/c_kiwi-obf.ll"
-grep -q "kw.cff.decoy" "$TMPDIR/c_kiwi-obf.ll"
-grep -q "indirectbr " "$TMPDIR/c_kiwi-obf.ll"
-grep -q "kw.icall.tbl." "$TMPDIR/c_kiwi-obf.ll"
-grep -q "kw.gep.ptr" "$TMPDIR/c_kiwi-obf.ll"
-grep -q "kw.cmp." "$TMPDIR/c_kiwi-obf.ll"
-grep -q "kw.mba." "$TMPDIR/c_kiwi-obf.ll"
-grep -q "kw.mba.pbar" "$TMPDIR/c_kiwi-obf.ll"
-grep -q "__kiwi_str_stack_dec_" "$TMPDIR/c_kiwi-obf.ll"
-grep -q "__kiwi_str_wipe_" "$TMPDIR/c_kiwi-obf.ll"
-grep -q "__kiwi_key_init_" "$TMPDIR/c_kiwi-obf.ll"
-grep -q "__kiwi_str_init_" "$TMPDIR/cpp_kiwi-obf.ll"
-grep -q "__kiwi_key_init_" "$TMPDIR/cpp_kiwi-obf.ll"
-grep -q "cmpxchg" "$TMPDIR/cpp_kiwi-obf.ll"
+assert_grep() {
+  local pat="$1"
+  local file="$2"
+  if ! grep -q "$pat" "$file"; then
+    echo "FAIL: expected pattern '$pat' not found in $file" >&2
+    exit 1
+  fi
+}
+
+assert_grep "kw.key.pool." "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.kdf.seeds." "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.lazy.init" "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.cff.dispatch" "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.cff.hub." "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.cff.decoy" "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "indirectbr " "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.icall.tbl." "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.gep.ptr" "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.cmp." "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.mba." "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "kw.data.a." "$TMPDIR/c_kiwi-data.ll"
+assert_grep "kw.data.b." "$TMPDIR/c_kiwi-data.ll"
+assert_grep "kw.dt.h" "$TMPDIR/c_kiwi-data.ll"
+assert_grep "kw.merged." "$TMPDIR/c_kiwi-merge.ll"
+assert_grep "kw.ad.frame" "$TMPDIR/c_kiwi-antidecomp.ll"
+assert_grep "kw.vm.exec." "$TMPDIR/c_kiwi-vm.ll"
+assert_grep "kw.vm.code." "$TMPDIR/c_kiwi-vm.ll"
+assert_grep "kw.vm.disp.2" "$TMPDIR/c_kiwi-vm.ll"
+assert_grep "kw.vm.rkeys" "$TMPDIR/c_kiwi-vm.ll"
+if grep -qE "kw\.op\.(v2|fv2)" "$TMPDIR/c_kiwi-obf.ll" "$TMPDIR/c_kiwi-bcf.ll"; then
+  echo "FAIL: legacy symmetric XOR opaque twin pattern detected in IR" >&2
+  exit 1
+fi
+if ! grep -qE "kw\.op\.(rivest|feistel)" "$TMPDIR/c_kiwi-bcf.ll"; then
+  echo "FAIL: asymmetric disguised-twin opaque predicate missing in BCF IR" >&2
+  exit 1
+fi
+assert_grep "kw.sp.pi" "$TMPDIR/c_kiwi-str.ll"
+assert_grep "kw.sdec.body" "$TMPDIR/c_kiwi-str.ll"
+assert_grep "kw.swipe.body" "$TMPDIR/c_kiwi-str.ll"
+if grep -q "__kiwi_str_stack_dec_" "$TMPDIR/c_kiwi-str.ll"; then
+  echo "FAIL: legacy hookable __kiwi_str_stack_dec_ helper should not be emitted in v2" >&2
+  exit 1
+fi
+assert_grep "__kiwi_key_init_" "$TMPDIR/c_kiwi-obf.ll"
+assert_grep "__kiwi_str_init_" "$TMPDIR/cpp_kiwi-obf.ll"
+assert_grep "cmpxchg" "$TMPDIR/cpp_kiwi-obf.ll"
+
+KIWI_LLVM_SEED=202604 KIWI_LLVM_LAZY_INIT=0 "$OPT" -load-pass-plugin="$PLUGIN" \
+  -passes="verify,kiwi-const,verify" -S "$TMPDIR/c_base.ll" -o "$TMPDIR/c_ctor_key.ll"
+assert_grep "llvm.global_ctors" "$TMPDIR/c_ctor_key.ll"
+assert_grep "__kiwi_key_init_" "$TMPDIR/c_ctor_key.ll"
+
+KIWI_LLVM_SEED=202604 KIWI_LLVM_PASSES=none "$CLANG" -O2 -S -emit-llvm \
+  -fpass-plugin="$PLUGIN" "$SCRIPT_DIR/test_suite.c" -o "$TMPDIR/c_anti_inline.ll"
+assert_grep "define internal .*@mix_lane(" "$TMPDIR/c_anti_inline.ll"
+assert_grep "define internal .*@ks_word(" "$TMPDIR/c_anti_inline.ll"
+
+KIWI_LLVM_SEED=202604 KIWI_LLVM_BCF_CLONE_PROB=100 "$OPT" -load-pass-plugin="$PLUGIN" \
+  -passes="verify,kiwi-bcf,verify" -S "$TMPDIR/c_base.ll" -o "$TMPDIR/c_bcf_clone.ll"
+assert_grep "kw.bcf.clone" "$TMPDIR/c_bcf_clone.ll"
+
 KIWI_LLVM_SEED=202604 KIWI_LLVM_STR_MODE=ctor "$OPT" -load-pass-plugin="$PLUGIN" \
   -passes="verify,kiwi-str,verify" -S "$TMPDIR/c_base.ll" -o "$TMPDIR/c_str_ctor.ll"
-grep -q "__kiwi_str_init_" "$TMPDIR/c_str_ctor.ll"
-grep -q "__kiwi_key_init_" "$TMPDIR/c_str_ctor.ll"
+assert_grep "__kiwi_str_init_" "$TMPDIR/c_str_ctor.ll"
+assert_grep "__kiwi_key_init_" "$TMPDIR/c_str_ctor.ll"
 
 TRIPLE_LINE="$(grep -m 1 '^target triple =' "$TMPDIR/c_base.ll" || true)"
 cat > "$TMPDIR/simd_ir.ll" << EOF
@@ -71,7 +119,7 @@ EOF
 KIWI_LLVM_SEED=202604 KIWI_LLVM_MBA_DENSITY=100 "$OPT" -load-pass-plugin="$PLUGIN" \
   -passes="verify,kiwi-mba,verify" -S "$TMPDIR/simd_ir.ll" -o "$TMPDIR/simd_mba.ll"
 grep -qE '"=(x|w),0"' "$TMPDIR/simd_mba.ll"
-echo "[ok] IR verified for all 10 passes (runtime key ctor, SIMD barriers, CFF+decoys, IBR, ICall, GEP, CMP, poly-MBA, stack-wipe + atomic ctor strings)"
+echo "[ok] IR verified for all 14 passes (16-slot lazy KDF pool, data split/SoA, merge, VM, antidecomp, CFFv2, BCFv2, StrV2, MBAv3, SIMD)"
 
 KIWI_LLVM_SEED=202604 "$OPT" -load-pass-plugin="$PLUGIN" \
   -passes="verify,kiwi-obf,verify,kiwi-obf,verify" -S "$TMPDIR/c_base.ll" -o "$TMPDIR/c_idem.ll"
@@ -123,15 +171,11 @@ exit:
 }
 EOF
 
-KIWI_LLVM_SEED=202604 "$OPT" -load-pass-plugin="$PLUGIN" \
-  -passes="verify,kiwi-ibr,verify" -S "$TMPDIR/edge_ir.ll" -o "$TMPDIR/edge_ibr.ll"
-KIWI_LLVM_SEED=202604 "$OPT" -load-pass-plugin="$PLUGIN" \
-  -passes="verify,kiwi-cff,verify" -S "$TMPDIR/edge_ir.ll" -o "$TMPDIR/edge_cff.ll"
-KIWI_LLVM_SEED=202604 "$OPT" -load-pass-plugin="$PLUGIN" \
-  -passes="verify,kiwi-mba,verify" -S "$TMPDIR/edge_ir.ll" -o "$TMPDIR/edge_mba.ll"
-KIWI_LLVM_SEED=202604 "$OPT" -load-pass-plugin="$PLUGIN" \
-  -passes="verify,kiwi-obf,verify" -S "$TMPDIR/edge_ir.ll" -o "$TMPDIR/edge_obf.ll"
-echo "[ok] Synthetic IR edge cases (dup-br PHI, unreachable self-use, undef MBA, swifterror) passed"
+for p in kiwi-ibr kiwi-cff kiwi-mba kiwi-vm kiwi-antidecomp kiwi-obf; do
+  KIWI_LLVM_SEED=202604 "$OPT" -load-pass-plugin="$PLUGIN" \
+    -passes="verify,${p},verify" -S "$TMPDIR/edge_ir.ll" -o "$TMPDIR/edge_${p}.ll"
+done
+echo "[ok] Synthetic IR edge cases passed"
 
 mkdir -p "$TMPDIR/dir_a" "$TMPDIR/dir_b"
 cp "$TMPDIR/c_base.ll" "$TMPDIR/dir_a/unit.ll"
@@ -145,9 +189,10 @@ KIWI_LLVM_SEED=999999 KIWI_LLVM_REPORT="$TMPDIR/multi.jsonl" "$OPT" -load-pass-p
   -passes="verify,kiwi-obf,verify" -S "$TMPDIR/dir_a/unit.ll" -o "$TMPDIR/det_c.ll"
 
 grep -q '"indirect_calls":' "$TMPDIR/report.json"
-grep -q '"geps_obfuscated":' "$TMPDIR/report.json"
-grep -q '"cmps_obfuscated":' "$TMPDIR/report.json"
-grep -q '"strings_stack":' "$TMPDIR/report.json"
+grep -q '"data_tables_obfuscated":' "$TMPDIR/report.json"
+grep -q '"functions_merged":' "$TMPDIR/report.json"
+grep -q '"antidecomp_applied":' "$TMPDIR/report.json"
+grep -q '"strings_per_load":' "$TMPDIR/report.json"
 if [ "$(wc -l < "$TMPDIR/multi.jsonl" | tr -d ' ')" -ne 2 ]; then
   echo "FAIL: JSONL multi-TU report expected 2 lines" >&2
   exit 1
@@ -185,19 +230,27 @@ EOF
 KIWI_LLVM_SEED=202604 "$CLANG" -O2 -fPIC -shared -fpass-plugin="$PLUGIN" \
   "$TMPDIR/shared_lib.c" -o "$TMPDIR/libtest_obf.so"
 if command -v nm >/dev/null 2>&1; then
-  if nm -g "$TMPDIR/libtest_obf.so" 2>/dev/null | grep -q "kw\.llvm\."; then
-    echo "FAIL: internal kw.llvm.* symbol leaked into shared library exports" >&2
+  if nm -g "$TMPDIR/libtest_obf.so" 2>/dev/null | grep -q "kw\."; then
+    echo "FAIL: internal kw.* symbol leaked into shared library exports" >&2
     exit 1
   fi
 fi
 echo "[ok] Shared library (-fPIC -shared) internal symbol hiding verified"
 
-for preset in light balanced standard strong; do
+for preset in light balanced standard strong max; do
   echo "[run] C preset=${preset} (-O2 -fPIE)"
   KIWI_LLVM_SEED=202604 KIWI_LLVM_PRESET="$preset" KIWI_LLVM_STATS=1 \
     "$CLANG" -O2 -fPIE -fpass-plugin="$PLUGIN" "$SCRIPT_DIR/test_suite.c" -o "$TMPDIR/c_${preset}"
   "$TMPDIR/c_${preset}" > "$TMPDIR/c_${preset}.out"
   diff -u "$TMPDIR/c_base.out" "$TMPDIR/c_${preset}.out"
+done
+
+for pass in data merge antidecomp vm; do
+  echo "[run] C standalone pass=${pass} (-O2 -fPIE)"
+  KIWI_LLVM_SEED=202604 KIWI_LLVM_PASSES="$pass" \
+    "$CLANG" -O2 -fPIE -fpass-plugin="$PLUGIN" "$SCRIPT_DIR/test_suite.c" -o "$TMPDIR/c_only_${pass}"
+  "$TMPDIR/c_only_${pass}" > "$TMPDIR/c_only_${pass}.out"
+  diff -u "$TMPDIR/c_base.out" "$TMPDIR/c_only_${pass}.out"
 done
 
 echo "[run] C mode=annotated"
@@ -206,31 +259,41 @@ KIWI_LLVM_SEED=202604 KIWI_LLVM_MODE=annotated KIWI_LLVM_STATS=1 \
 "$TMPDIR/c_annot" > "$TMPDIR/c_annot.out"
 diff -u "$TMPDIR/c_base.out" "$TMPDIR/c_annot.out"
 
-echo "[run] C++ preset=balanced, standard & strong"
-for preset in balanced standard strong; do
+echo "[run] C++ presets=balanced, standard, strong, max"
+for preset in balanced standard strong max; do
   KIWI_LLVM_SEED=202604 KIWI_LLVM_PRESET="$preset" KIWI_LLVM_STATS=1 \
     "$CLANGXX" -O2 -fPIE -pthread -std=c++17 -fpass-plugin="$PLUGIN" "$SCRIPT_DIR/test_cpp.cpp" -o "$TMPDIR/cpp_${preset}"
   "$TMPDIR/cpp_${preset}" > "$TMPDIR/cpp_${preset}.out"
   diff -u "$TMPDIR/cpp_base.out" "$TMPDIR/cpp_${preset}.out"
 done
 
-for secret in KIWI_LLVM_SECRET_TOKEN_9421 KIWI_ALIGNED_32BYTE_STACK_SECRET_9911 KIWI_STAGE_ALPHA_7710 KIWI_STAGE_BETA_8820; do
+for secret in KIWI_LLVM_SECRET_TOKEN_9421 KIWI_ALIGNED_32BYTE_STACK_SECRET_9911 KIWI_STAGE_ALPHA_7710 KIWI_STAGE_BETA_8820 KIWI_LOOP_PERLOAD_DOMAIN_3141; do
   if grep -aFq "$secret" "$TMPDIR/c_strong"; then
     echo "FAIL: plaintext string '$secret' leaked into obfuscated C binary" >&2
     exit 1
   fi
 done
-if python3 -c "import sys; d=open(sys.argv[1],'rb').read(); sys.exit(0 if 'KIWI_UTF16_SECRET_5519'.encode('utf-16le') not in d else 1)" "$TMPDIR/c_strong"; then
-  true
-else
-  echo "FAIL: UTF-16LE secret leaked into obfuscated C binary" >&2
-  exit 1
-fi
+python3 - "$TMPDIR/c_strong" << 'PY'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+if "KIWI_UTF16_SECRET_5519".encode("utf-16le") in data:
+    sys.exit("FAIL: UTF-16LE secret leaked into obfuscated C binary")
+targets_bytes = struct.pack("<4I", 0x7A4E21C3, 0x9B15D067, 0x3C8F4A2D, 0xE62091B5)
+if targets_bytes in data:
+    sys.exit("FAIL: plaintext TARGETS[] table leaked into obfuscated C binary")
+rounds_bytes = struct.pack("<4I", 0x6A09E667, 0xBB67AE85, 7, 0x3C6EF372)
+if rounds_bytes in data:
+    sys.exit("FAIL: plaintext ROUNDS[] struct table leaked into obfuscated C binary")
+flag_bytes = bytes([0x00, 0x05, 0x11, 0x76, 0x91, 0xA8, 0x03, 0xE3,
+                    0x19, 0x00, 0x5D, 0x0B, 0x84, 0x9E, 0x07, 0xD2])
+if flag_bytes in data:
+    sys.exit("FAIL: plaintext FLAG_CT[] table leaked into obfuscated C binary")
+PY
 if grep -aFq "KIWI_CPP_GLOBAL_CTOR_SECRET_4412" "$TMPDIR/cpp_strong"; then
   echo "FAIL: plaintext string 'KIWI_CPP_GLOBAL_CTOR_SECRET_4412' leaked into obfuscated C++ binary" >&2
   exit 1
 fi
-echo "[ok] All C, aligned-stack, UTF-16LE, and C++ secret strings encrypted"
+echo "[ok] All C/C++ strings (per-load, stack, UTF-16LE, ctor) and constant tables (ROUNDS/TARGETS/FLAG_CT) encrypted"
 
 KIWI_LLVM_SEED=202604 KIWI_LLVM_REPORT="$TMPDIR/o0_on.json" "$CLANG" -O0 -fpass-plugin="$PLUGIN" \
   "$SCRIPT_DIR/test_suite.c" -o "$TMPDIR/c_o0"
@@ -290,4 +353,4 @@ if command -v rustc >/dev/null 2>&1; then
   fi
 fi
 
-echo "=== ALL KIWI-LLVM v1.2.0 TESTS PASSED ==="
+echo "=== ALL KIWI-LLVM v2.0.0 TESTS PASSED ==="
