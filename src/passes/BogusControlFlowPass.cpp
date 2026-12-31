@@ -361,8 +361,12 @@ unsigned runBogusControlFlow(Function &F, Module &M, RuntimeKeyPool &Pool, bool 
           if (BO->getType()->isIntegerTy() && !BO->getType()->isIntegerTy(1)) {
             for (unsigned idx = 0; idx < BO->getNumOperands(); ++idx) {
               if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(idx))) {
+                unsigned bw = CI->getBitWidth();
                 uint64_t mask = nextRand(rng) | 1ULL;
-                APInt mutated = CI->getValue() ^ APInt(CI->getBitWidth(), mask, false, true);
+                if (bw < 64) {
+                  mask &= (1ULL << bw) - 1ULL;
+                }
+                APInt mutated = CI->getValue() ^ APInt(bw, mask, false);
                 BO->setOperand(idx, ConstantInt::get(CI->getType(), mutated));
               }
             }

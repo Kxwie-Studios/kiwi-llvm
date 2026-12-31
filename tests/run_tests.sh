@@ -68,7 +68,7 @@ if grep -qE "kw\.op\.(v2|fv2)" "$TMPDIR/c_kiwi-obf.ll" "$TMPDIR/c_kiwi-bcf.ll"; 
   echo "FAIL: legacy symmetric XOR opaque twin pattern detected in IR" >&2
   exit 1
 fi
-if ! grep -qE "kw\.op\.(rivest|feistel)" "$TMPDIR/c_kiwi-bcf.ll"; then
+if ! grep -qE "kw\.op\.(sboxspn|rivest|feistel)" "$TMPDIR/c_kiwi-bcf.ll"; then
   echo "FAIL: asymmetric disguised-twin opaque predicate missing in BCF IR" >&2
   exit 1
 fi
