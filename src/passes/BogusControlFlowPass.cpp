@@ -53,7 +53,8 @@ static bool canDualCloneBody(BasicBlock *BodyBB) {
   return HasTransformableOp;
 }
 
-static void diversifyClonedBlock(BasicBlock *CloneBB, Module &M, std::mt19937_64 &rng) {
+static void diversifyClonedBlock(BasicBlock *CloneBB, Module &M, AllocaInst *ScratchSlot,
+                                 std::mt19937_64 &rng) {
   std::vector<BinaryOperator *> Ops;
   for (Instruction &I : *CloneBB) {
     auto *BO = dyn_cast<BinaryOperator>(&I);
@@ -69,47 +70,60 @@ static void diversifyClonedBlock(BasicBlock *CloneBB, Module &M, std::mt19937_64
     }
   }
 
+  Type *I64 = Type::getInt64Ty(M.getContext());
   for (BinaryOperator *BO : Ops) {
     IRBuilder<> B(BO);
     Value *L = BO->getOperand(0);
     Value *R = BO->getOperand(1);
     Type *Ty = BO->getType();
+    auto bounceHalf = [&](Value *Half, const Twine &Tag) -> Value * {
+      if (ScratchSlot) {
+        uint64_t Mask = nextRand(rng) | 1ULL;
+        Value *V64 = (Ty == I64) ? Half : B.CreateZExt(Half, I64, "kw.cl.z64");
+        B.CreateStore(B.CreateXor(V64, ConstantInt::get(I64, Mask), "kw.cl.me"), ScratchSlot, true);
+        Value *Loaded = B.CreateXor(B.CreateLoad(I64, ScratchSlot, true, "kw.cl.ml"),
+                                    ConstantInt::get(I64, Mask), "kw.cl.md");
+        Value *Out = (Ty == I64) ? Loaded : B.CreateTrunc(Loaded, Ty, "kw.cl.tr");
+        return insertOpaqueBarrier(B, M, Out, Tag);
+      }
+      return insertOpaqueBarrier(B, M, Half, Tag);
+    };
     Value *Rep = nullptr;
     switch (BO->getOpcode()) {
     case Instruction::Add: {
       if ((nextRand(rng) & 1ULL) == 0) {
         Value *OrV = B.CreateOr(L, R, "kw.cl.o");
         Value *AndV = B.CreateAnd(L, R, "kw.cl.a");
-        Rep = B.CreateAdd(insertOpaqueBarrier(B, M, OrV, "kw.cl.ob"), AndV, "kw.cl.add");
+        Rep = B.CreateAdd(bounceHalf(OrV, "kw.cl.ob"), AndV, "kw.cl.add");
       } else {
         Value *XorV = B.CreateXor(L, R, "kw.cl.x");
         Value *AndV = B.CreateShl(B.CreateAnd(L, R, "kw.cl.a"), ConstantInt::get(Ty, 1), "kw.cl.s");
-        Rep = B.CreateAdd(insertOpaqueBarrier(B, M, XorV, "kw.cl.xb"), AndV, "kw.cl.add");
+        Rep = B.CreateAdd(bounceHalf(XorV, "kw.cl.xb"), AndV, "kw.cl.add");
       }
       break;
     }
     case Instruction::Sub: {
       Value *NotR = B.CreateNot(R, "kw.cl.nr");
-      Value *S1 = B.CreateAdd(L, insertOpaqueBarrier(B, M, NotR, "kw.cl.nrb"), "kw.cl.s1");
+      Value *S1 = B.CreateAdd(L, bounceHalf(NotR, "kw.cl.nrb"), "kw.cl.s1");
       Rep = B.CreateAdd(S1, ConstantInt::get(Ty, 1), "kw.cl.sub");
       break;
     }
     case Instruction::Xor: {
       Value *OrV = B.CreateOr(L, R, "kw.cl.o");
       Value *AndV = B.CreateAnd(L, R, "kw.cl.a");
-      Rep = B.CreateSub(insertOpaqueBarrier(B, M, OrV, "kw.cl.ob"), AndV, "kw.cl.xor");
+      Rep = B.CreateSub(bounceHalf(OrV, "kw.cl.ob"), AndV, "kw.cl.xor");
       break;
     }
     case Instruction::And: {
       Value *OrV = B.CreateOr(L, R, "kw.cl.o");
       Value *XorV = B.CreateXor(L, R, "kw.cl.x");
-      Rep = B.CreateSub(insertOpaqueBarrier(B, M, OrV, "kw.cl.ob"), XorV, "kw.cl.and");
+      Rep = B.CreateSub(bounceHalf(OrV, "kw.cl.ob"), XorV, "kw.cl.and");
       break;
     }
     case Instruction::Or: {
       Value *XorV = B.CreateXor(L, R, "kw.cl.x");
       Value *AndV = B.CreateAnd(L, R, "kw.cl.a");
-      Rep = B.CreateAdd(insertOpaqueBarrier(B, M, XorV, "kw.cl.xb"), AndV, "kw.cl.or");
+      Rep = B.CreateAdd(bounceHalf(XorV, "kw.cl.xb"), AndV, "kw.cl.or");
       break;
     }
     default:
@@ -235,7 +249,7 @@ unsigned runBogusControlFlow(Function &F, Module &M, RuntimeKeyPool &Pool, bool 
         RemapInstruction(CI, VMap, RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
       }
       CB.CreateBr(TailBB);
-      diversifyClonedBlock(CloneBB, M, rng);
+      diversifyClonedBlock(CloneBB, M, ensureShadowSlot(), rng);
 
       BB->getTerminator()->eraseFromParent();
       IRBuilder<> B(BB);
@@ -269,6 +283,7 @@ unsigned runBogusControlFlow(Function &F, Module &M, RuntimeKeyPool &Pool, bool 
       if (bodyIsPure && !pureBeforeDemote.empty()) {
         for (Instruction *BI : pureBeforeDemote) {
           Instruction *CloneI = BI->clone();
+          CloneI->dropPoisonGeneratingFlags();
           if (BI->hasName()) {
             CloneI->setName(BI->getName() + ".kw.junk");
           }
@@ -292,6 +307,7 @@ unsigned runBogusControlFlow(Function &F, Module &M, RuntimeKeyPool &Pool, bool 
           }
           if (!opsAvailable) continue;
           Instruction *CloneI = BI->clone();
+          CloneI->dropPoisonGeneratingFlags();
           if (BI->hasName()) {
             CloneI->setName(BI->getName() + ".kw.junk");
           }
@@ -337,6 +353,7 @@ unsigned runBogusControlFlow(Function &F, Module &M, RuntimeKeyPool &Pool, bool 
     }
 
     for (Instruction &JI : *JunkBB) {
+      JI.dropPoisonGeneratingFlags();
       if (auto *BO = dyn_cast<BinaryOperator>(&JI)) {
         auto Op = BO->getOpcode();
         if (Op == Instruction::Add || Op == Instruction::Sub || Op == Instruction::Xor ||
@@ -345,7 +362,7 @@ unsigned runBogusControlFlow(Function &F, Module &M, RuntimeKeyPool &Pool, bool 
             for (unsigned idx = 0; idx < BO->getNumOperands(); ++idx) {
               if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(idx))) {
                 uint64_t mask = nextRand(rng) | 1ULL;
-                APInt mutated = CI->getValue() ^ APInt(CI->getBitWidth(), mask, false);
+                APInt mutated = CI->getValue() ^ APInt(CI->getBitWidth(), mask, false, true);
                 BO->setOperand(idx, ConstantInt::get(CI->getType(), mutated));
               }
             }

@@ -85,12 +85,27 @@ unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets, Run
   TableGV->setAlignment(Align(8));
 
   Value *Zero64 = ConstantInt::get(I64, 0);
+  ArrayType *ScratchArrTy = ArrayType::get(I64, 4);
+  DenseMap<Function *, AllocaInst *> FnScratch;
   unsigned Rewritten = 0;
 
   for (CallInst *CI : CallSites) {
     Function *Callee = CI->getCalledFunction();
     auto It = IndexMap.find(Callee);
     if (It == IndexMap.end()) continue;
+
+    Function *Caller = CI->getFunction();
+    AllocaInst *Scratch = nullptr;
+    auto SIt = FnScratch.find(Caller);
+    if (SIt != FnScratch.end()) {
+      Scratch = SIt->second;
+    } else if (Caller && !Caller->empty() && !Caller->isPresplitCoroutine()) {
+      BasicBlock &Entry = Caller->getEntryBlock();
+      IRBuilder<> EB(&Entry, Entry.getFirstInsertionPt());
+      Scratch = EB.CreateAlloca(ScratchArrTy, nullptr, "kw.ic.mem");
+      Scratch->setAlignment(Align(16));
+      FnScratch[Caller] = Scratch;
+    }
 
     IRBuilder<> B(CI);
     unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
@@ -102,8 +117,20 @@ unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets, Run
     Value *Key32 = B.CreateTrunc(BarKey, I32, "kw.ic.k32");
     Value *KeyMix = B.CreateAdd(Key32, ConstantInt::get(I32, SiteSalt), "kw.ic.kmix");
     Value *EncC = ConstantInt::get(I32, EncIdx);
-    Value *RealIdx = B.CreateSub(B.CreateOr(EncC, KeyMix, "kw.ic.o"),
-                                 B.CreateAnd(EncC, KeyMix, "kw.ic.a"), "kw.ic.idx");
+    Value *OrV = B.CreateOr(EncC, KeyMix, "kw.ic.o");
+    if (Scratch) {
+      uint64_t SlotSalt = nextRand(rng) | 1ULL;
+      uint32_t MemMask = static_cast<uint32_t>(nextRand(rng) | 1u);
+      Value *Slot = B.CreateAnd(B.CreateXor(BarKey, ConstantInt::get(I64, SlotSalt), "kw.ic.sx"),
+                                ConstantInt::get(I64, 3), "kw.ic.sl");
+      Value *MPtr = B.CreateInBoundsGEP(ScratchArrTy, Scratch, {Zero64, Slot}, "kw.ic.mp");
+      Value *Enc64 = B.CreateZExt(B.CreateXor(OrV, ConstantInt::get(I32, MemMask), "kw.ic.xm"), I64,
+                                  "kw.ic.xz");
+      B.CreateStore(Enc64, MPtr, true);
+      OrV = B.CreateXor(B.CreateTrunc(B.CreateLoad(I64, MPtr, true, "kw.ic.xl"), I32, "kw.ic.xt"),
+                        ConstantInt::get(I32, MemMask), "kw.ic.xd");
+    }
+    Value *RealIdx = B.CreateSub(OrV, B.CreateAnd(EncC, KeyMix, "kw.ic.a"), "kw.ic.idx");
     Value *Idx64 = B.CreateZExt(RealIdx, I64, "kw.ic.idx64");
     Value *SlotPtr = B.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.ic.slot");
     LoadInst *FnPtr = B.CreateLoad(PtrTy, SlotPtr, "kw.ic.fn");

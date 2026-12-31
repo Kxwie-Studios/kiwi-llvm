@@ -821,9 +821,7 @@ static Value *emitFeistel64Twin(IRBuilder<> &B, Module &M, Value *X, const uint3
     Value *NextR = nullptr;
     if (r == 0) {
       Value *FAdj = B.CreateXor(FOut, ConstantInt::get(I32, DeltaL), Name + ".fd");
-      Value *OrV = B.CreateOr(L, FAdj, Name + ".mo");
-      Value *AndV = B.CreateAnd(L, FAdj, Name + ".ma");
-      NextR = insertOpaqueBarrier(B, M, B.CreateSub(OrV, AndV, Name + ".nr"), Name + ".r0b");
+      NextR = insertOpaqueBarrier(B, M, B.CreateXor(L, FAdj, Name + ".nr"), Name + ".r0b");
     } else {
       NextR = B.CreateXor(L, FOut, Name + ".nr");
       if (r == 2) {
@@ -840,11 +838,75 @@ static Value *emitFeistel64Twin(IRBuilder<> &B, Module &M, Value *X, const uint3
   return B.CreateOr(Lo64, Hi64, Name);
 }
 
+static Value *emitSBoxSubByte64(IRBuilder<> &B, Module &M, Value *V, unsigned BytePos,
+                                RuntimeKeyPool &Pool, const Twine &Name) {
+  LLVMContext &Ctx = M.getContext();
+  Type *I8 = Type::getInt8Ty(Ctx);
+  Type *I64 = Type::getInt64Ty(Ctx);
+  ArrayType *SBoxArrTy = ArrayType::get(I8, 256);
+  Value *Zero64 = ConstantInt::get(I64, 0);
+  unsigned Shift = (BytePos & 7u) * 8u;
+  Value *RawB = Shift ? B.CreateLShr(V, ConstantInt::get(I64, Shift), Name + ".sh") : V;
+  Value *Idx = B.CreateAnd(RawB, ConstantInt::get(I64, 0xFF), Name + ".idx");
+  Value *P0 = B.CreateInBoundsGEP(SBoxArrTy, Pool.SBoxS0GV, {Zero64, Idx}, Name + ".p0");
+  Value *P1 = B.CreateInBoundsGEP(SBoxArrTy, Pool.SBoxS1GV, {Zero64, Idx}, Name + ".p1");
+  Value *S0 = B.CreateLoad(I8, P0, Name + ".s0");
+  Value *S1 = B.CreateLoad(I8, P1, Name + ".s1");
+  Value *Sub = B.CreateZExt(B.CreateXor(S0, S1, Name + ".sx"), I64, Name + ".sz");
+  uint64_t ClearMask = ~(0xFFULL << Shift);
+  Value *Cleared = B.CreateAnd(V, ConstantInt::get(I64, ClearMask), Name + ".clr");
+  Value *Placed = Shift ? B.CreateShl(Sub, ConstantInt::get(I64, Shift), Name + ".pl") : Sub;
+  return B.CreateOr(Cleared, Placed, Name);
+}
+
+static Value *emitSBoxSpnBijection64(IRBuilder<> &B, Module &M, Value *X, RuntimeKeyPool &Pool,
+                                     uint64_t M1, uint64_t K1, unsigned Sh1, uint64_t M2,
+                                     uint64_t K2, unsigned Sh2, const Twine &Name) {
+  Type *I64 = Type::getInt64Ty(M.getContext());
+  Value *V = insertOpaqueBarrier(B, M, X, Name + ".in");
+  V = B.CreateAdd(B.CreateMul(V, ConstantInt::get(I64, M1 | 1ULL), Name + ".m1"),
+                  ConstantInt::get(I64, K1), Name + ".k1");
+  V = emitSBoxSubByte64(B, M, V, 0, Pool, Name + ".sb0");
+  V = emitSBoxSubByte64(B, M, V, 3, Pool, Name + ".sb1");
+  V = B.CreateXor(V, B.CreateLShr(V, ConstantInt::get(I64, Sh1), Name + ".sr1"), Name + ".x1");
+  V = insertOpaqueBarrier(B, M, V, Name + ".mb");
+  V = B.CreateAdd(B.CreateMul(V, ConstantInt::get(I64, M2 | 1ULL), Name + ".m2"),
+                  ConstantInt::get(I64, K2), Name + ".k2");
+  V = emitSBoxSubByte64(B, M, V, 1, Pool, Name + ".sb2");
+  V = emitSBoxSubByte64(B, M, V, 5, Pool, Name + ".sb3");
+  V = B.CreateXor(V, B.CreateLShr(V, ConstantInt::get(I64, Sh2), Name + ".sr2"), Name + ".x2");
+  return insertOpaqueBarrier(B, M, V, Name);
+}
+
 Value *emitBijectionOpaqueTrue(IRBuilder<> &B, Module &M, Function &F, BasicBlock *InsertBB,
                                const DominatorTree *DT, RuntimeKeyPool *Pool, bool AllowPoolKeys,
                                std::mt19937_64 &rng) {
   Type *I64 = Type::getInt64Ty(M.getContext());
   Value *V = harvestLiveInt64(B, M, F, InsertBB, DT, Pool, AllowPoolKeys, rng);
+
+  if (Pool && Pool->SBoxS0GV && Pool->SBoxS1GV) {
+    uint64_t A0 = nextRand(rng) | 1ULL;
+    uint64_t A1 = nextRand(rng) | 1ULL;
+    uint64_t D = nextRand(rng) | 1ULL;
+    uint64_t B0 = A0 + A1 * D;
+    uint64_t M1 = nextRand(rng) | 1ULL;
+    uint64_t K1 = nextRand(rng) | 1ULL;
+    uint64_t M2 = nextRand(rng) | 1ULL;
+    uint64_t K2 = nextRand(rng) | 1ULL;
+    unsigned Sh1 = 13u + static_cast<unsigned>(nextRand(rng) % 15u);
+    unsigned Sh2 = 17u + static_cast<unsigned>(nextRand(rng) % 17u);
+
+    Value *V1 = insertOpaqueBarrier(B, M, V, "kw.op.sp1.v");
+    Value *P1 = B.CreateAdd(B.CreateMul(V1, ConstantInt::get(I64, A1), "kw.op.sp1.m"),
+                            ConstantInt::get(I64, A0), "kw.op.sp1.p");
+    Value *H1 = emitSBoxSpnBijection64(B, M, P1, *Pool, M1, K1, Sh1, M2, K2, Sh2, "kw.op.sp1");
+
+    Value *V2 = insertOpaqueBarrier(B, M, V, "kw.op.sp2.v");
+    Value *P2 = B.CreateAdd(B.CreateMul(V2, ConstantInt::get(I64, A1), "kw.op.sp2.m"),
+                            ConstantInt::get(I64, B0), "kw.op.sp2.p");
+    Value *H2 = emitSBoxSpnBijection64(B, M, P2, *Pool, M1, K1, Sh1, M2, K2, Sh2, "kw.op.sp2");
+    return B.CreateICmpNE(H1, H2, "kw.op.sboxspn");
+  }
 
   if ((nextRand(rng) & 1ULL) == 0) {
     uint64_t A0 = nextRand(rng) | 1ULL;

@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.2.0
+
+- Fixed an LLVM 23 `X86AsmPrinter` segfault (`0xC0000005` via `MO_CImmediate` on `IMUL32rri`/`ADD32ri`) in `BogusControlFlowPass` caused by `APInt(bitWidth, val, false)` leaving unmasked upper 32 bits in `APInt::U.VAL` under NDEBUG builds; switched to `implicitTrunc = true` and dropped poison-generating flags (`nsw`/`nuw`/`exact`) in synthesized junk blocks.
+- Upgraded `emitBijectionOpaqueTrue` in `ObfUtils` to a 2-round 2-share 256-byte `.rodata` S-box SPN bijection (`emitSBoxSpnBijection64`), eliminating pure-bitvector Z3 opaque predicate reductions when `RuntimeKeyPool` is active.
+- Eliminated binary-level pure-SSA SiMBA collapses across all passes by splitting linear MBA expressions across indexed volatile `[4 x i64]` stack scratchpads in `ControlFlowFlatteningPass`, `IndirectBranchPass`, `IndirectCallPass`, `BogusControlFlowPass`, `VirtualizationPass`, and `MbaSubstitutionPass` (including partial-prefix non-elementary validation in 3-variable MBA synthesis and scratchpad barriers between persistent-chain ARX encode/decode pairs), dropping strict dataflow-aware SiMBA collapses to `0/7079` across `light`, `balanced`, `standard`, `strong`, and `max` presets while cutting `standard` latency to `593 ns/op` and `strong` to `925 ns/op`.
+
 ## v2.1.0
 
 - Added a per-module 2-share masked 256-byte Fisher-Yates S-box (`kw.sbox.s0.*`, `kw.sbox.s1.*`) and `emitSBoxArxStep64` / `emitArgEntangledSeed64` in `ObfUtils` so CFF (`kw.cff.pacc`) and VM (`kw.vm.sacc`) state accumulators seed from live function arguments across 4 nonlinear S-box-ARX rounds and step on every block transition or VM dispatch.

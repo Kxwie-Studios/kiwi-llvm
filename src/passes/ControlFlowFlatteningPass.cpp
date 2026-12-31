@@ -189,10 +189,12 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
   IntegerType *I32 = Type::getInt32Ty(Ctx);
   IntegerType *I64 = Type::getInt64Ty(Ctx);
 
+  ArrayType *ShadowArrTy = ArrayType::get(I64, 4);
   IRBuilder<> EntryB(Entry, Entry->getFirstInsertionPt());
   AllocaInst *StateVar = EntryB.CreateAlloca(I32, nullptr, "kw.cff.state");
   AllocaInst *PathAcc = EntryB.CreateAlloca(I64, nullptr, "kw.cff.pacc");
-  AllocaInst *ShadowSlot = EntryB.CreateAlloca(I64, nullptr, "kw.cff.shadow");
+  AllocaInst *ShadowSlot = EntryB.CreateAlloca(ShadowArrTy, nullptr, "kw.cff.shadow");
+  ShadowSlot->setAlignment(Align(16));
 
   std::vector<BasicBlock *> decoyBBs;
   decoyBBs.reserve(decoyStates);
@@ -244,6 +246,24 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
 
   Value *Zero64 = ConstantInt::get(I64, 0);
 
+  auto emitSplitXor32 = [&](IRBuilder<> &B, Value *A, Value *C, Value *IdxSeed) -> Value * {
+    uint64_t SlotSalt = nextRand(rng) | 1ULL;
+    uint32_t MemMask = static_cast<uint32_t>(nextRand(rng) | 1u);
+    Value *Seed64 =
+        (IdxSeed->getType() == I64) ? IdxSeed : B.CreateZExt(IdxSeed, I64, "kw.cff.sz");
+    Value *Slot = B.CreateAnd(B.CreateXor(Seed64, ConstantInt::get(I64, SlotSalt), "kw.cff.sx"),
+                              ConstantInt::get(I64, 3), "kw.cff.sl");
+    Value *MPtr = B.CreateInBoundsGEP(ShadowArrTy, ShadowSlot, {Zero64, Slot}, "kw.cff.mp");
+    Value *OrV = B.CreateOr(A, C, "kw.cff.xo");
+    Value *Enc64 = B.CreateZExt(B.CreateXor(OrV, ConstantInt::get(I32, MemMask), "kw.cff.xm"), I64,
+                                "kw.cff.xz");
+    B.CreateStore(Enc64, MPtr, true);
+    Value *Rel32 = B.CreateXor(
+        B.CreateTrunc(B.CreateLoad(I64, MPtr, true, "kw.cff.xl"), I32, "kw.cff.xt"),
+        ConstantInt::get(I32, MemMask), "kw.cff.xd");
+    return B.CreateSub(Rel32, B.CreateAnd(A, C, "kw.cff.xa"), "kw.cff.xr");
+  };
+
   for (unsigned h = 0; h < NumHubs; ++h) {
     BasicBlock *Hub = BasicBlock::Create(Ctx, "kw.cff.dispatch", &F, origBBs.front());
     Hubs.push_back(Hub);
@@ -253,16 +273,13 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
     Value *CurMasked = insertOpaqueBarrier(DB, M, RawState, "kw.cff.cbar");
     LoadInst *CurPath = DB.CreateLoad(I64, PathAcc, true, "kw.cff.pcur");
     Value *CurPath32 = DB.CreateTrunc(CurPath, I32, "kw.cff.p32");
-    Value *CurState = DB.CreateSub(DB.CreateOr(CurMasked, CurPath32, "kw.cff.po"),
-                                   DB.CreateAnd(CurMasked, CurPath32, "kw.cff.pa"), "kw.cff.pu");
+    Value *CurState = emitSplitXor32(DB, CurMasked, CurPath32, CurPath);
 
     Value *Unmasked = CurState;
     if (AllowPoolKeys) {
       Value *K64 = loadKeyPoolSlot(DB, M, Pool, StatePoolSlot, "kw.cff.kp");
       Value *K32 = DB.CreateTrunc(K64, I32, "kw.cff.k32");
-      Value *OrV = DB.CreateOr(CurState, K32, "kw.cff.mo");
-      Value *AndV = DB.CreateAnd(CurState, K32, "kw.cff.ma");
-      Unmasked = DB.CreateSub(OrV, AndV, "kw.cff.um");
+      Unmasked = DB.CreateXor(CurState, K32, "kw.cff.um");
     }
 
     Value *SlotIdx = DB.CreateMul(DB.CreateSub(Unmasked, ConstantInt::get(I32, StateOff),
@@ -316,8 +333,7 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
                                     "kw.cff.np");
     B.CreateStore(NewP, PathAcc, true);
     Value *NewP32 = B.CreateTrunc(NewP, I32, "kw.cff.np32");
-    return B.CreateSub(B.CreateOr(NextRaw, NewP32, "kw.cff.no"),
-                       B.CreateAnd(NextRaw, NewP32, "kw.cff.na"), "kw.cff.nm");
+    return emitSplitXor32(B, NextRaw, NewP32, NewP);
   };
 
   auto loadUnmaskedCur = [&](IRBuilder<> &B) -> Value * {
@@ -325,8 +341,7 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
     Value *CurM = insertOpaqueBarrier(B, M, RawCur, "kw.cff.cb");
     LoadInst *OldP = B.CreateLoad(I64, PathAcc, true, "kw.cff.cp");
     Value *OldP32 = B.CreateTrunc(OldP, I32, "kw.cff.cp32");
-    return B.CreateSub(B.CreateOr(CurM, OldP32, "kw.cff.co"),
-                       B.CreateAnd(CurM, OldP32, "kw.cff.ca"), "kw.cff.cu");
+    return B.CreateXor(CurM, OldP32, "kw.cff.cu");
   };
 
   auto emitDiffUncond = [&](IRBuilder<> &B, uint32_t CurId, uint32_t NextId) {
@@ -362,8 +377,7 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
     Value *P0 = emitArgEntangledSeed64(B, M, F, Pool, AllowPoolKeys, rng, "kw.cff.p0");
     B.CreateStore(P0, PathAcc, true);
     Value *P0_32 = B.CreateTrunc(P0, I32, "kw.cff.p032");
-    Value *PathMasked = B.CreateSub(B.CreateOr(TargetState, P0_32, "kw.cff.pmo"),
-                                    B.CreateAnd(TargetState, P0_32, "kw.cff.pma"), "kw.cff.pm");
+    Value *PathMasked = B.CreateXor(TargetState, P0_32, "kw.cff.pm");
     if (AllowPoolKeys) {
       unsigned ESlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
       uint32_t EK = static_cast<uint32_t>(Pool.Values[ESlot]);
@@ -379,7 +393,8 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
   Instruction *EntryTerm = Entry->getTerminator();
   {
     IRBuilder<> InitB(EntryTerm);
-    InitB.CreateStore(ConstantInt::get(I64, 0), ShadowSlot);
+    Value *Shadow0 = InitB.CreateInBoundsGEP(ShadowArrTy, ShadowSlot, {Zero64, Zero64}, "kw.cff.s0");
+    InitB.CreateStore(ConstantInt::get(I64, 0), Shadow0);
     if (auto *Br = dyn_cast<BranchInst>(EntryTerm)) {
       Value *InitId = nullptr;
       if (Br->isUnconditional()) {
@@ -488,7 +503,9 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
         DB.CreateMul(LiveV, ConstantInt::get(I64, (nextRand(rng) | 1ULL)), "kw.decoy.m"),
         ConstantInt::get(I64, nextRand(rng) | 1ULL), "kw.decoy.x");
     Value *BarMix = insertOpaqueBarrier(DB, M, Mix, "kw.decoy.sink");
-    DB.CreateStore(BarMix, ShadowSlot, true);
+    Value *DecoyShadow =
+        DB.CreateInBoundsGEP(ShadowArrTy, ShadowSlot, {Zero64, Zero64}, "kw.decoy.sp");
+    DB.CreateStore(BarMix, DecoyShadow, true);
 
     unsigned Writes = 0;
     for (AllocaInst *SpillA : decodableIntSpills) {

@@ -17,12 +17,35 @@ namespace kiwi_llvm {
 
 namespace {
 
-static Value *emitMbaXor32(IRBuilder<> &B, Value *A, Value *C, std::mt19937_64 &rng) {
+static Value *bounceIbr32(IRBuilder<> &B, Module &M, Value *V, Value *IdxSeed,
+                          AllocaInst *Scratch, std::mt19937_64 &rng) {
+  if (!Scratch) return insertOpaqueBarrier(B, M, V, "kw.ibr.bar");
+  Type *I32 = V->getType();
+  Type *I64 = Type::getInt64Ty(M.getContext());
+  ArrayType *ArrTy = ArrayType::get(I64, 4);
+  uint64_t SlotSalt = nextRand(rng) | 1ULL;
+  uint32_t MemMask = static_cast<uint32_t>(nextRand(rng) | 1u);
+  Value *Seed64 = B.CreateZExt(IdxSeed, I64, "kw.ibr.sz");
+  Value *Slot = B.CreateAnd(B.CreateXor(Seed64, ConstantInt::get(I64, SlotSalt), "kw.ibr.sx"),
+                            ConstantInt::get(I64, 3), "kw.ibr.sl");
+  Value *MPtr = B.CreateInBoundsGEP(ArrTy, Scratch, {ConstantInt::get(I64, 0), Slot}, "kw.ibr.mp");
+  Value *Enc64 = B.CreateZExt(B.CreateXor(V, ConstantInt::get(I32, MemMask), "kw.ibr.xm"), I64,
+                              "kw.ibr.xz");
+  B.CreateStore(Enc64, MPtr, true);
+  Value *Rel32 = B.CreateXor(
+      B.CreateTrunc(B.CreateLoad(I64, MPtr, true, "kw.ibr.xl"), I32, "kw.ibr.xt"),
+      ConstantInt::get(I32, MemMask), "kw.ibr.xd");
+  return insertOpaqueBarrier(B, M, Rel32, "kw.ibr.bar");
+}
+
+static Value *emitMbaXor32(IRBuilder<> &B, Module &M, Value *A, Value *C, AllocaInst *Scratch,
+                           std::mt19937_64 &rng) {
   Type *I32 = A->getType();
   if ((nextRand(rng) & 1ULL) == 0) {
-    return B.CreateSub(B.CreateOr(A, C, "kw.ibr.o"), B.CreateAnd(A, C, "kw.ibr.a"), "kw.ibr.idx");
+    Value *OrV = bounceIbr32(B, M, B.CreateOr(A, C, "kw.ibr.o"), C, Scratch, rng);
+    return B.CreateSub(OrV, B.CreateAnd(A, C, "kw.ibr.a"), "kw.ibr.idx");
   }
-  Value *Sum = B.CreateAdd(A, C, "kw.ibr.s");
+  Value *Sum = bounceIbr32(B, M, B.CreateAdd(A, C, "kw.ibr.s"), C, Scratch, rng);
   Value *TwoAnd = B.CreateShl(B.CreateAnd(A, C, "kw.ibr.a"), ConstantInt::get(I32, 1), "kw.ibr.sh");
   return B.CreateSub(Sum, TwoAnd, "kw.ibr.idx");
 }
@@ -114,6 +137,13 @@ unsigned runIndirectBranching(Function &F, Module &M, RuntimeKeyPool &Pool, std:
       new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage, ArrInit, TableName);
   TableGV->setAlignment(Align(8));
 
+  AllocaInst *IbrScratch = nullptr;
+  if (!F.isPresplitCoroutine()) {
+    IRBuilder<> EB(Entry, Entry->getFirstInsertionPt());
+    IbrScratch = EB.CreateAlloca(ArrayType::get(I64, 4), nullptr, "kw.ibr.mem");
+    IbrScratch->setAlignment(Align(16));
+  }
+
   Value *Zero64 = ConstantInt::get(I64, 0);
   unsigned Converted = 0;
 
@@ -150,7 +180,7 @@ unsigned runIndirectBranching(Function &F, Module &M, RuntimeKeyPool &Pool, std:
       EncIdx = ConstantInt::get(I32, Enc0);
     }
 
-    Value *RealIdx = emitMbaXor32(B, EncIdx, KeyMixed, rng);
+    Value *RealIdx = emitMbaXor32(B, M, EncIdx, KeyMixed, IbrScratch, rng);
     Value *Idx64 = B.CreateZExt(RealIdx, I64, "kw.ibr.idx64");
     Value *SlotPtr = B.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.ibr.slot");
     LoadInst *TargetAddr = B.CreateLoad(PtrTy, SlotPtr, "kw.ibr.dst");
@@ -212,7 +242,7 @@ unsigned runIndirectBranching(Function &F, Module &M, RuntimeKeyPool &Pool, std:
           "kw.ibr.sws");
     }
 
-    Value *RealIdx = emitMbaXor32(B, EncIdx, KeyMixed, rng);
+    Value *RealIdx = emitMbaXor32(B, M, EncIdx, KeyMixed, IbrScratch, rng);
     Value *Idx64 = B.CreateZExt(RealIdx, I64, "kw.ibr.idx64");
     Value *SlotPtr = B.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.ibr.slot");
     LoadInst *TargetAddr = B.CreateLoad(PtrTy, SlotPtr, "kw.ibr.dst");

@@ -19,7 +19,7 @@
 #include <vector>
 
 #ifndef KIWI_LLVM_VERSION
-#define KIWI_LLVM_VERSION "v2.1.0"
+#define KIWI_LLVM_VERSION "v2.2.0"
 #endif
 
 using namespace llvm;

@@ -1389,6 +1389,9 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
   AllocaInst *CallArgsSlot = EB.CreateAlloca(ArrayType::get(I8, 8), nullptr, "vm.cargs");
   AllocaInst *VRegKeys = EB.CreateAlloca(VRegKeyArrTy, nullptr, "kw.vm.rkeys");
   VRegKeys->setAlignment(Align(16));
+  ArrayType *VmScratchTy = ArrayType::get(I64, 4);
+  AllocaInst *VmMbaScratch = EB.CreateAlloca(VmScratchTy, nullptr, "kw.vm.mscratch");
+  VmMbaScratch->setAlignment(Align(16));
   AllocaInst *LastMaskVar = EB.CreateAlloca(I64, nullptr, "kw.vm.lmask");
   AllocaInst *VmStateAcc = EB.CreateAlloca(I64, nullptr, "kw.vm.sacc");
   Value *CodeKey = loadKeyPoolSlot(EB, M, Pool, CK.poolSlot, "vm.ck");
@@ -1877,13 +1880,31 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
           return B.CreateXor(A, C);
         });
       } else if (Var == 1) {
-        buildBinOpInto(HBB, h, [&](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          Value *O = insertOpaqueBarrier(B, M, B.CreateOr(A, C, "x1o"), "x1b");
+        uint64_t S1 = nextRand(rng) | 1ULL;
+        uint64_t M1 = nextRand(rng) | 1ULL;
+        buildBinOpInto(HBB, h, [&, S1, M1](IRBuilder<> &B, Value *A, Value *C, Value *) {
+          Value *Slot = B.CreateAnd(B.CreateXor(C, ConstantInt::get(I64, S1), "x1s"),
+                                    ConstantInt::get(I64, 3), "x1i");
+          Value *MPtr =
+              B.CreateInBoundsGEP(VmScratchTy, VmMbaScratch, {ConstantInt::get(I64, 0), Slot}, "x1p");
+          B.CreateStore(B.CreateXor(B.CreateOr(A, C, "x1o"), ConstantInt::get(I64, M1), "x1e"),
+                        MPtr, true);
+          Value *O = B.CreateXor(B.CreateLoad(I64, MPtr, true, "x1l"), ConstantInt::get(I64, M1),
+                                 "x1b");
           return B.CreateSub(O, B.CreateAnd(A, C, "x1a"), "x1r");
         });
       } else {
-        buildBinOpInto(HBB, h, [&](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          Value *S = insertOpaqueBarrier(B, M, B.CreateAdd(A, C, "x2s"), "x2b");
+        uint64_t S2 = nextRand(rng) | 1ULL;
+        uint64_t M2 = nextRand(rng) | 1ULL;
+        buildBinOpInto(HBB, h, [&, S2, M2](IRBuilder<> &B, Value *A, Value *C, Value *) {
+          Value *Slot = B.CreateAnd(B.CreateXor(C, ConstantInt::get(I64, S2), "x2sl"),
+                                    ConstantInt::get(I64, 3), "x2i");
+          Value *MPtr =
+              B.CreateInBoundsGEP(VmScratchTy, VmMbaScratch, {ConstantInt::get(I64, 0), Slot}, "x2p");
+          B.CreateStore(B.CreateXor(B.CreateAdd(A, C, "x2s"), ConstantInt::get(I64, M2), "x2e"),
+                        MPtr, true);
+          Value *S = B.CreateXor(B.CreateLoad(I64, MPtr, true, "x2l"), ConstantInt::get(I64, M2),
+                                 "x2b");
           Value *D = B.CreateShl(B.CreateAnd(A, C, "x2a"), ConstantInt::get(I64, 1), "x2d");
           return B.CreateSub(S, D, "x2r");
         });
@@ -1895,8 +1916,17 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
           return B.CreateAnd(A, C);
         });
       } else {
-        buildBinOpInto(HBB, h, [&](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          Value *S = insertOpaqueBarrier(B, M, B.CreateAdd(A, C, "n1s"), "n1b");
+        uint64_t Sn = nextRand(rng) | 1ULL;
+        uint64_t Mn = nextRand(rng) | 1ULL;
+        buildBinOpInto(HBB, h, [&, Sn, Mn](IRBuilder<> &B, Value *A, Value *C, Value *) {
+          Value *Slot = B.CreateAnd(B.CreateXor(C, ConstantInt::get(I64, Sn), "n1sl"),
+                                    ConstantInt::get(I64, 3), "n1i");
+          Value *MPtr =
+              B.CreateInBoundsGEP(VmScratchTy, VmMbaScratch, {ConstantInt::get(I64, 0), Slot}, "n1p");
+          B.CreateStore(B.CreateXor(B.CreateAdd(A, C, "n1s"), ConstantInt::get(I64, Mn), "n1e"),
+                        MPtr, true);
+          Value *S = B.CreateXor(B.CreateLoad(I64, MPtr, true, "n1l"), ConstantInt::get(I64, Mn),
+                                 "n1b");
           return B.CreateSub(S, B.CreateOr(A, C, "n1o"), "n1r");
         });
       }
@@ -1907,8 +1937,17 @@ static Function *buildVmInterpreter(Module &M, const CompiledVmUnit &Unit, Runti
           return B.CreateOr(A, C);
         });
       } else {
-        buildBinOpInto(HBB, h, [&](IRBuilder<> &B, Value *A, Value *C, Value *) {
-          Value *X = insertOpaqueBarrier(B, M, B.CreateXor(A, C, "o1x"), "o1b");
+        uint64_t So = nextRand(rng) | 1ULL;
+        uint64_t Mo = nextRand(rng) | 1ULL;
+        buildBinOpInto(HBB, h, [&, So, Mo](IRBuilder<> &B, Value *A, Value *C, Value *) {
+          Value *Slot = B.CreateAnd(B.CreateXor(C, ConstantInt::get(I64, So), "o1sl"),
+                                    ConstantInt::get(I64, 3), "o1i");
+          Value *MPtr =
+              B.CreateInBoundsGEP(VmScratchTy, VmMbaScratch, {ConstantInt::get(I64, 0), Slot}, "o1p");
+          B.CreateStore(B.CreateXor(B.CreateXor(A, C, "o1x"), ConstantInt::get(I64, Mo), "o1e"),
+                        MPtr, true);
+          Value *X = B.CreateXor(B.CreateLoad(I64, MPtr, true, "o1l"), ConstantInt::get(I64, Mo),
+                                 "o1b");
           return B.CreateAdd(X, B.CreateAnd(A, C, "o1a"), "o1r");
         });
       }

@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
-echo "=== kiwi-llvm v2.1.0 verification suite ==="
+echo "=== kiwi-llvm v2.2.0 verification suite ==="
 echo "plugin : $PLUGIN"
 echo "clang  : $($CLANG --version | head -n 1)"
 echo "opt    : $($OPT --version | head -n 1)"
@@ -361,4 +361,4 @@ if command -v rustc >/dev/null 2>&1; then
   fi
 fi
 
-echo "=== ALL KIWI-LLVM v2.1.0 TESTS PASSED ==="
+echo "=== ALL KIWI-LLVM v2.2.0 TESTS PASSED ==="
