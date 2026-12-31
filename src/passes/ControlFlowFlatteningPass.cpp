@@ -276,10 +276,11 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
     Value *CurState = emitSplitXor32(DB, CurMasked, CurPath32, CurPath);
 
     Value *Unmasked = CurState;
+    Value *PoolK32 = nullptr;
     if (AllowPoolKeys) {
       Value *K64 = loadKeyPoolSlot(DB, M, Pool, StatePoolSlot, "kw.cff.kp");
-      Value *K32 = DB.CreateTrunc(K64, I32, "kw.cff.k32");
-      Unmasked = DB.CreateXor(CurState, K32, "kw.cff.um");
+      PoolK32 = DB.CreateTrunc(K64, I32, "kw.cff.k32");
+      Unmasked = DB.CreateXor(CurState, PoolK32, "kw.cff.um");
     }
 
     Value *SlotIdx = DB.CreateMul(DB.CreateSub(Unmasked, ConstantInt::get(I32, StateOff),
@@ -287,31 +288,55 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
                                   ConstantInt::get(I32, StateInv), "kw.cff.slot");
 
     if (UseIbrHubs) {
-      uint32_t HubPermP = static_cast<uint32_t>(pickCoprime(TotalSlots, rng));
-      uint32_t HubPermOff = static_cast<uint32_t>(nextRand(rng) % TotalSlots);
+      uint32_t Pow2Slots = 1u;
+      while (Pow2Slots < TotalSlots) {
+        Pow2Slots <<= 1u;
+      }
+      uint32_t Pow2Mask = Pow2Slots - 1u;
+      uint32_t HubPermP = static_cast<uint32_t>(nextRand(rng) | 1u);
+      uint32_t HubPermOff = static_cast<uint32_t>(nextRand(rng) & Pow2Mask);
+      uint32_t HubSalt32 = static_cast<uint32_t>(nextRand(rng) | 1u);
+      uint32_t HubMask32 = PoolKey32 + HubSalt32;
 
-      Type *PtrTy = BlockAddress::get(&F, blockAtSlot[0])->getType();
-      std::vector<Constant *> TableElems(TotalSlots, nullptr);
-      for (uint32_t s = 0; s < TotalSlots; ++s) {
-        uint32_t PermPos = static_cast<uint32_t>((static_cast<uint64_t>(s) * HubPermP + HubPermOff) %
-                                                 TotalSlots);
-        TableElems[PermPos] = BlockAddress::get(&F, blockAtSlot[s]);
+      Type *I8 = Type::getInt8Ty(Ctx);
+      BasicBlock *AnchorBB = origBBs[0];
+      Constant *AnchorAddr = BlockAddress::get(&F, AnchorBB);
+      Constant *AnchorInt64 = ConstantExpr::getPtrToInt(AnchorAddr, I64);
+      BasicBlock *PadFallback = decoyBBs.empty() ? origBBs[0] : decoyBBs[0];
+
+      std::vector<Constant *> TableElems(Pow2Slots, nullptr);
+      for (uint32_t s = 0; s < Pow2Slots; ++s) {
+        uint32_t PermPos = ((s * HubPermP) + HubPermOff) & Pow2Mask;
+        BasicBlock *TargetBB = (s < TotalSlots) ? blockAtSlot[s] : PadFallback;
+        Constant *DstInt64 = ConstantExpr::getPtrToInt(BlockAddress::get(&F, TargetBB), I64);
+        Constant *Diff32 = ConstantExpr::getTrunc(ConstantExpr::getSub(DstInt64, AnchorInt64), I32);
+        TableElems[PermPos] = ConstantExpr::getAdd(Diff32, ConstantInt::get(I32, HubMask32));
       }
 
-      ArrayType *ArrTy = ArrayType::get(PtrTy, TotalSlots);
+      ArrayType *ArrTy = ArrayType::get(I32, Pow2Slots);
       std::string TblName =
           "kw.cff.hub." + toHex64(fnv1a64(F.getName()) ^ nextRand(rng) ^ h);
       auto *TableGV = new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage,
                                          ConstantArray::get(ArrTy, TableElems), TblName);
-      TableGV->setAlignment(Align(8));
+      TableGV->setAlignment(Align(4));
 
-      Value *PermIdx = DB.CreateURem(
+      Value *PermIdx = DB.CreateAnd(
           DB.CreateAdd(DB.CreateMul(SlotIdx, ConstantInt::get(I32, HubPermP), "kw.cff.pm"),
                        ConstantInt::get(I32, HubPermOff), "kw.cff.po"),
-          ConstantInt::get(I32, TotalSlots), "kw.cff.pi");
+          ConstantInt::get(I32, Pow2Mask), "kw.cff.pi");
       Value *Idx64 = DB.CreateZExt(PermIdx, I64, "kw.cff.i64");
       Value *SlotPtr = DB.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.cff.tp");
-      LoadInst *TargetAddr = DB.CreateLoad(PtrTy, SlotPtr, "kw.cff.dst");
+      LoadInst *EncOff32 = DB.CreateLoad(I32, SlotPtr, "kw.cff.eoff");
+      Value *HubUnmask32 = ConstantInt::get(I32, HubSalt32);
+      if (AllowPoolKeys && PoolK32) {
+        HubUnmask32 = DB.CreateAdd(PoolK32, HubUnmask32, "kw.cff.hkm");
+      } else {
+        HubUnmask32 = insertOpaqueBarrier(DB, M, HubUnmask32, "kw.cff.hkb");
+      }
+      Value *Off32 = DB.CreateSub(EncOff32, HubUnmask32, "kw.cff.off32");
+      Value *Off64 = DB.CreateSExt(Off32, I64, "kw.cff.off64");
+      Value *AnchorBar = insertOpaqueBarrier(DB, M, AnchorAddr, "kw.cff.anc");
+      Value *TargetAddr = DB.CreateGEP(I8, AnchorBar, Off64, "kw.cff.dst");
       IndirectBrInst *IBR = DB.CreateIndirectBr(TargetAddr, TotalSlots);
       for (uint32_t s = 0; s < TotalSlots; ++s) {
         IBR->addDestination(blockAtSlot[s]);

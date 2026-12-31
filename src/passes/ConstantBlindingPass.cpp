@@ -11,8 +11,52 @@ using namespace llvm;
 
 namespace kiwi_llvm {
 
+namespace {
+
+static Value *emitBlindedConst(IRBuilder<> &B, Module &M, RuntimeKeyPool &Pool, ConstantInt *CI,
+                               std::mt19937_64 &rng) {
+  Type *Ty = CI->getType();
+  unsigned Bits = Ty->getIntegerBitWidth();
+
+  unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+  Value *BarShare64 = loadKeyPoolSlot(B, M, Pool, PoolSlot, "kw.cb.kp");
+  Value *ShareVal = (Bits == 64) ? BarShare64 : B.CreateTrunc(BarShare64, Ty, "kw.cb.st");
+
+  uint64_t mask = (Bits == 64) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << Bits) - 1ULL);
+  uint64_t shareNum = Pool.Values[PoolSlot] & mask;
+  uint64_t cVal = CI->getZExtValue() & mask;
+  uint64_t siteSalt = (nextRand(rng) | 1ULL) & mask;
+  unsigned variant = static_cast<unsigned>(nextRand(rng) % 4u);
+
+  if (variant == 0) {
+    uint64_t mixed = (shareNum + siteSalt) & mask;
+    uint64_t encoded = (cVal ^ mixed) & mask;
+    Value *Key = B.CreateAdd(ShareVal, ConstantInt::get(Ty, siteSalt), "kw.cb.k");
+    return B.CreateXor(Key, ConstantInt::get(Ty, encoded), "kw.cb.v");
+  }
+  if (variant == 1) {
+    uint64_t mixed = (shareNum ^ siteSalt) & mask;
+    uint64_t encoded = (cVal + mixed) & mask;
+    Value *Key = B.CreateXor(ShareVal, ConstantInt::get(Ty, siteSalt), "kw.cb.k");
+    return B.CreateSub(ConstantInt::get(Ty, encoded), Key, "kw.cb.v");
+  }
+  if (variant == 2) {
+    uint64_t mixed = (shareNum ^ siteSalt) & mask;
+    uint64_t encoded = (cVal - mixed) & mask;
+    Value *Key = B.CreateXor(ShareVal, ConstantInt::get(Ty, siteSalt), "kw.cb.k");
+    return B.CreateAdd(Key, ConstantInt::get(Ty, encoded), "kw.cb.v");
+  }
+  uint64_t mulA = (nextRand(rng) | 1ULL) & mask;
+  uint64_t invA = modInv64(mulA) & mask;
+  uint64_t encC = ((cVal * mulA) + shareNum) & mask;
+  Value *SubV = B.CreateSub(ConstantInt::get(Ty, encC), ShareVal, "kw.cb.asub");
+  return B.CreateMul(SubV, ConstantInt::get(Ty, invA), "kw.cb.v");
+}
+
+}
+
 unsigned runConstantBlinding(Function &F, Module &M, RuntimeKeyPool &Pool, unsigned maxSites,
-                             std::mt19937_64 &rng) {
+                             std::mt19937_64 &rng, bool userLargeOnly) {
   if (maxSites == 0) return 0;
 
   struct Site {
@@ -21,22 +65,37 @@ unsigned runConstantBlinding(Function &F, Module &M, RuntimeKeyPool &Pool, unsig
     ConstantInt *CI;
   };
 
+  struct PhiSite {
+    PHINode *PN;
+    unsigned InIdx;
+    ConstantInt *CI;
+  };
+
   std::vector<Site> userSites;
   std::vector<Site> obfSites;
+  std::vector<PhiSite> phiSites;
 
-  auto considerOperand = [&](Instruction &I, unsigned idx, bool isObf, bool isShiftAmt) {
-    auto *CI = dyn_cast<ConstantInt>(I.getOperand(idx));
-    if (!CI) return;
+  auto isValidIntConst = [](ConstantInt *CI, bool isShiftAmt) -> bool {
+    if (!CI) return false;
     Type *Ty = CI->getType();
     if (!Ty->isIntegerTy(8) && !Ty->isIntegerTy(16) && !Ty->isIntegerTy(32) && !Ty->isIntegerTy(64))
-      return;
+      return false;
     uint64_t val = CI->getZExtValue();
     if (isShiftAmt) {
       unsigned Bits = Ty->getIntegerBitWidth();
-      if (val < 1ULL || val >= Bits) return;
-    } else {
-      if (CI->isZero() || CI->isOne() || CI->isAllOnesValue() || CI->isMinusOne()) return;
-      if (val < 2ULL) return;
+      return val >= 1ULL && val < Bits;
+    }
+    if (CI->isZero() || CI->isOne() || CI->isAllOnesValue() || CI->isMinusOne()) return false;
+    return val >= 2ULL;
+  };
+
+  auto considerOperand = [&](Instruction &I, unsigned idx, bool isObf, bool isShiftAmt) {
+    auto *CI = dyn_cast<ConstantInt>(I.getOperand(idx));
+    if (!isValidIntConst(CI, isShiftAmt)) return;
+    if (userLargeOnly) {
+      if (isObf || isShiftAmt || CI->getZExtValue() < 0x1000ULL) return;
+      userSites.push_back({&I, idx, CI});
+      return;
     }
     if (isObf) {
       obfSites.push_back({&I, idx, CI});
@@ -49,7 +108,21 @@ unsigned runConstantBlinding(Function &F, Module &M, RuntimeKeyPool &Pool, unsig
     for (Instruction &I : BB) {
       bool isObf = I.getName().starts_with("kw.");
 
-      if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
+      if (auto *PN = dyn_cast<PHINode>(&I)) {
+        if (isObf) continue;
+        for (unsigned i = 0; i < PN->getNumIncomingValues(); ++i) {
+          auto *CI = dyn_cast<ConstantInt>(PN->getIncomingValue(i));
+          if (!isValidIntConst(CI, false)) continue;
+          if (userLargeOnly && CI->getZExtValue() < 0x1000ULL) continue;
+          BasicBlock *InBB = PN->getIncomingBlock(i);
+          Instruction *Term = InBB ? InBB->getTerminator() : nullptr;
+          if (!Term || isa<CallBase>(Term) || isa<CatchSwitchInst>(Term) ||
+              isa<CleanupReturnInst>(Term)) {
+            continue;
+          }
+          phiSites.push_back({PN, i, CI});
+        }
+      } else if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
         auto Op = BO->getOpcode();
         if (Op == Instruction::Add || Op == Instruction::Sub || Op == Instruction::Xor ||
             Op == Instruction::And || Op == Instruction::Or || Op == Instruction::Mul) {
@@ -87,60 +160,32 @@ unsigned runConstantBlinding(Function &F, Module &M, RuntimeKeyPool &Pool, unsig
     }
   }
 
-  std::vector<Site> worklist;
-  worklist.reserve(maxSites);
+  unsigned Blinded = 0;
+  unsigned Cap = userLargeOnly ? 256u : maxSites;
+
+  for (const PhiSite &PS : phiSites) {
+    if (Blinded >= Cap) break;
+    BasicBlock *InBB = PS.PN->getIncomingBlock(PS.InIdx);
+    IRBuilder<> B(InBB->getTerminator());
+    PS.PN->setIncomingValue(PS.InIdx, emitBlindedConst(B, M, Pool, PS.CI, rng));
+    ++Blinded;
+  }
+
   for (const Site &S : userSites) {
-    if (worklist.size() >= maxSites) break;
-    worklist.push_back(S);
-  }
-  for (const Site &S : obfSites) {
-    if (worklist.size() >= maxSites) break;
-    worklist.push_back(S);
-  }
-
-  for (const Site &S : worklist) {
+    if (Blinded >= Cap) break;
     IRBuilder<> B(S.Inst);
-    Type *Ty = S.CI->getType();
-    unsigned Bits = Ty->getIntegerBitWidth();
-
-    unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
-    Value *BarShare64 = loadKeyPoolSlot(B, M, Pool, PoolSlot, "kw.cb.kp");
-    Value *ShareVal = (Bits == 64) ? BarShare64 : B.CreateTrunc(BarShare64, Ty, "kw.cb.st");
-
-    uint64_t mask = (Bits == 64) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << Bits) - 1ULL);
-    uint64_t shareNum = Pool.Values[PoolSlot] & mask;
-    uint64_t cVal = S.CI->getZExtValue() & mask;
-    uint64_t siteSalt = (nextRand(rng) | 1ULL) & mask;
-    unsigned variant = static_cast<unsigned>(nextRand(rng) % 4u);
-
-    Value *Decoded = nullptr;
-    if (variant == 0) {
-      uint64_t mixed = (shareNum + siteSalt) & mask;
-      uint64_t encoded = (cVal ^ mixed) & mask;
-      Value *Key = B.CreateAdd(ShareVal, ConstantInt::get(Ty, siteSalt), "kw.cb.k");
-      Decoded = B.CreateXor(Key, ConstantInt::get(Ty, encoded), "kw.cb.v");
-    } else if (variant == 1) {
-      uint64_t mixed = (shareNum ^ siteSalt) & mask;
-      uint64_t encoded = (cVal + mixed) & mask;
-      Value *Key = B.CreateXor(ShareVal, ConstantInt::get(Ty, siteSalt), "kw.cb.k");
-      Decoded = B.CreateSub(ConstantInt::get(Ty, encoded), Key, "kw.cb.v");
-    } else if (variant == 2) {
-      uint64_t mixed = (shareNum ^ siteSalt) & mask;
-      uint64_t encoded = (cVal - mixed) & mask;
-      Value *Key = B.CreateXor(ShareVal, ConstantInt::get(Ty, siteSalt), "kw.cb.k");
-      Decoded = B.CreateAdd(Key, ConstantInt::get(Ty, encoded), "kw.cb.v");
-    } else {
-      uint64_t mulA = (nextRand(rng) | 1ULL) & mask;
-      uint64_t invA = modInv64(mulA) & mask;
-      uint64_t encC = ((cVal * mulA) + shareNum) & mask;
-      Value *SubV = B.CreateSub(ConstantInt::get(Ty, encC), ShareVal, "kw.cb.asub");
-      Decoded = B.CreateMul(SubV, ConstantInt::get(Ty, invA), "kw.cb.v");
-    }
-
-    S.Inst->setOperand(S.OpIdx, Decoded);
+    S.Inst->setOperand(S.OpIdx, emitBlindedConst(B, M, Pool, S.CI, rng));
+    ++Blinded;
   }
 
-  return static_cast<unsigned>(worklist.size());
+  for (const Site &S : obfSites) {
+    if (Blinded >= Cap) break;
+    IRBuilder<> B(S.Inst);
+    S.Inst->setOperand(S.OpIdx, emitBlindedConst(B, M, Pool, S.CI, rng));
+    ++Blinded;
+  }
+
+  return Blinded;
 }
 
 }

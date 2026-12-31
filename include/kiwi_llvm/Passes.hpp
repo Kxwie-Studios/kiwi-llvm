@@ -55,7 +55,8 @@ unsigned runCompareObfuscation(llvm::Function &F, llvm::Module &M, RuntimeKeyPoo
                                bool AllowPoolKeys, unsigned maxSites, std::mt19937_64 &rng);
 
 unsigned runConstantBlinding(llvm::Function &F, llvm::Module &M, RuntimeKeyPool &Pool,
-                             unsigned maxSites, std::mt19937_64 &rng);
+                             unsigned maxSites, std::mt19937_64 &rng,
+                             bool userLargeOnly = false);
 
 unsigned runMbaSubstitution(llvm::Function &F, llvm::Module &M, unsigned densityPct,
                             unsigned depth, std::mt19937_64 &rng,

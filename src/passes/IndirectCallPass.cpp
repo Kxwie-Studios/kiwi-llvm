@@ -69,22 +69,42 @@ unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets, Run
 
   DenseMap<Function *, uint32_t> IndexMap;
   IndexMap.reserve(static_cast<unsigned>(Callees.size()));
-  std::vector<Constant *> TableElems;
-  TableElems.reserve(Callees.size());
+  std::vector<Constant *> DummyElems;
+  DummyElems.reserve(Callees.size());
 
   for (size_t i = 0; i < Callees.size(); ++i) {
     IndexMap[Callees[i]] = static_cast<uint32_t>(i);
-    TableElems.push_back(Callees[i]);
+    DummyElems.push_back(ConstantInt::get(I64, nextRand(rng) | 1ULL));
   }
 
-  ArrayType *ArrTy = ArrayType::get(PtrTy, TableElems.size());
-  Constant *ArrInit = ConstantArray::get(ArrTy, TableElems);
+  unsigned TblPoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+  uint64_t TblSalt64 = nextRand(rng) | 1ULL;
+  uint64_t TblStep64 = nextRand(rng) | 1ULL;
+
+  ArrayType *ArrTy = ArrayType::get(I64, DummyElems.size());
+  Constant *ArrInit = ConstantArray::get(ArrTy, DummyElems);
   std::string TableName = "kw.icall.tbl." + toHex64(nextRand(rng));
   auto *TableGV =
-      new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage, ArrInit, TableName);
+      new GlobalVariable(M, ArrTy, false, GlobalValue::InternalLinkage, ArrInit, TableName);
   TableGV->setAlignment(Align(8));
 
   Value *Zero64 = ConstantInt::get(I64, 0);
+  if (Pool.ReleaseBB) {
+    IRBuilder<> RB(Pool.ReleaseBB, Pool.ReleaseBB->getFirstInsertionPt());
+    Value *TblKey = loadKeyPoolSlot(RB, M, Pool, TblPoolSlot, "kw.ic.tk");
+    for (size_t i = 0; i < Callees.size(); ++i) {
+      Value *Addr64 = RB.CreatePtrToInt(Callees[i], I64, "kw.ic.p2i");
+      uint64_t SlotSalt = TblSalt64 + static_cast<uint64_t>(i) * TblStep64;
+      Value *Mask = RB.CreateXor(TblKey, ConstantInt::get(I64, SlotSalt), "kw.ic.mk");
+      Value *Enc = RB.CreateXor(Addr64, Mask, "kw.ic.enc");
+      Value *SlotPtr =
+          RB.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, ConstantInt::get(I64, i)}, "kw.ic.ip");
+      RB.CreateStore(Enc, SlotPtr, true);
+    }
+  } else {
+    return 0;
+  }
+
   ArrayType *ScratchArrTy = ArrayType::get(I64, 4);
   DenseMap<Function *, AllocaInst *> FnScratch;
   unsigned Rewritten = 0;
@@ -133,7 +153,13 @@ unsigned runIndirectCalls(Module &M, const std::vector<Function *> &Targets, Run
     Value *RealIdx = B.CreateSub(OrV, B.CreateAnd(EncC, KeyMix, "kw.ic.a"), "kw.ic.idx");
     Value *Idx64 = B.CreateZExt(RealIdx, I64, "kw.ic.idx64");
     Value *SlotPtr = B.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.ic.slot");
-    LoadInst *FnPtr = B.CreateLoad(PtrTy, SlotPtr, "kw.ic.fn");
+    LoadInst *EncPtr = B.CreateLoad(I64, SlotPtr, true, "kw.ic.efn");
+    Value *TblKey = loadKeyPoolSlot(B, M, Pool, TblPoolSlot, "kw.ic.tk");
+    Value *SlotSalt = B.CreateAdd(ConstantInt::get(I64, TblSalt64),
+                                  B.CreateMul(Idx64, ConstantInt::get(I64, TblStep64), "kw.ic.st"),
+                                  "kw.ic.ss");
+    Value *RawAddr = B.CreateXor(EncPtr, B.CreateXor(TblKey, SlotSalt, "kw.ic.um"), "kw.ic.raw");
+    Value *FnPtr = B.CreateIntToPtr(RawAddr, PtrTy, "kw.ic.fn");
     Value *BarFn = insertOpaqueBarrier(B, M, FnPtr, "kw.ic.fnbar");
 
     CI->setCalledOperand(BarFn);

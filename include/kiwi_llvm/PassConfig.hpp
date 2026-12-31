@@ -48,14 +48,14 @@ struct PassConfig {
   TargetMode mode = TargetMode::All;
   PassMask passes;
 
-  unsigned splitCount = 2;
-  unsigned bcfProb = 55;
-  unsigned bcfCloneProb = 35;
-  unsigned bcfMaxLoopDepth = 1;
+  unsigned splitCount = 1;
+  unsigned bcfProb = 35;
+  unsigned bcfCloneProb = 25;
+  unsigned bcfMaxLoopDepth = 0;
   unsigned cffDecoyStates = 3;
-  unsigned mbaDensity = 70;
+  unsigned mbaDensity = 55;
   unsigned mbaDepth = 1;
-  unsigned maxConstSites = 112;
+  unsigned maxConstSites = 80;
   unsigned maxGepSites = 64;
   unsigned maxCmpSites = 64;
   unsigned minStringLen = 4;

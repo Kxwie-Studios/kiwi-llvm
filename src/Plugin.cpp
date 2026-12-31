@@ -19,7 +19,7 @@
 #include <vector>
 
 #ifndef KIWI_LLVM_VERSION
-#define KIWI_LLVM_VERSION "v2.2.0"
+#define KIWI_LLVM_VERSION "v2.3.0"
 #endif
 
 using namespace llvm;
@@ -247,6 +247,19 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
       }
     }
 
+    unsigned UserMdKind = M.getContext().getMDKindID("kw.u");
+    MDNode *UserMdTag = MDNode::get(M.getContext(), {});
+    for (TargetEntry &Entry : Eligible) {
+      if (Entry.IsVmInterp) continue;
+      for (BasicBlock &BB : *Entry.Fn) {
+        for (Instruction &I : BB) {
+          if (isa<BinaryOperator>(I) || isa<SelectInst>(I) || isa<GetElementPtrInst>(I)) {
+            I.setMetadata(UserMdKind, UserMdTag);
+          }
+        }
+      }
+    }
+
     for (TargetEntry &Entry : Eligible) {
       Function &F = *Entry.Fn;
       const PassMask &Active = Entry.Active;
@@ -263,6 +276,11 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
       }
 
       bool CfgPrepModified = false;
+      if (Active.constBlind && Cfg.maxConstSites > 0) {
+        unsigned PreBlinded = runConstantBlinding(F, M, Pool, Cfg.maxConstSites, funcRng, true);
+        Stats.constantsBlinded += PreBlinded;
+        if (PreBlinded > 0) Entry.Modified = true;
+      }
       bool CfgSafe = (Active.split || Active.antidecomp || Active.bcf || Active.cff || Active.ibr) &&
                      prepareAndValidateForCFG(F, CfgPrepModified);
       if (CfgPrepModified) {
@@ -350,6 +368,18 @@ struct KiwiLlvmModulePass : public PassInfoMixin<KiwiLlvmModulePass> {
             runMbaSubstitution(F, M, MbaDens, MbaDep, funcRng, &Pool, Entry.AllowPoolKeys);
         Stats.mbaSubstitutions += Subs;
         if (Subs > 0) Entry.Modified = true;
+      }
+
+      unsigned NoMbaMdKind = M.getContext().getMDKindID("kw.nomba");
+      for (BasicBlock &BB : F) {
+        for (Instruction &I : BB) {
+          if (I.getMetadata(UserMdKind)) {
+            I.setMetadata(UserMdKind, nullptr);
+          }
+          if (I.getMetadata(NoMbaMdKind)) {
+            I.setMetadata(NoMbaMdKind, nullptr);
+          }
+        }
       }
 
       countIrSize(F, Stats.blocksAfter, Stats.instsAfter);

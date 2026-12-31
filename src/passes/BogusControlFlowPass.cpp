@@ -385,11 +385,13 @@ unsigned runBogusControlFlow(Function &F, Module &M, RuntimeKeyPool &Pool, bool 
                        JB.CreateMul(JA, ConstantInt::get(I64, (nextRand(rng) | 1ULL)), "kw.junk.m"),
                        "kw.junk.a1"),
           C2, "kw.junk.sub");
+      uint64_t FoldMul = nextRand(rng) | 1ULL;
       for (Value *JV : junkOutputs) {
         Value *Ext = JV->getType()->getIntegerBitWidth() < 64
                          ? JB.CreateZExt(JV, I64, "kw.junk.zext")
                          : JV;
-        Acc = JB.CreateXor(Acc, Ext, "kw.junk.fold");
+        Acc = JB.CreateXor(JB.CreateMul(Acc, ConstantInt::get(I64, FoldMul), "kw.junk.fm"), Ext,
+                           "kw.junk.fold");
       }
       Value *SinkVal = insertOpaqueBarrier(JB, M, Acc, "kw.junk.sink");
       JB.CreateStore(SinkVal, ensureShadowSlot(), true);

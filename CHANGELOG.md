@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.3.0
+
+- Replaced raw `BlockAddress` pointer tables in `ControlFlowFlatteningPass` and `IndirectBranchPass` with key-masked 32-bit anchor-relative offset tables (`[N x i32]` over power-of-2 padded CFF hubs, removing the per-dispatch `urem` division), and replaced static `.rdata` callee tables in `IndirectCallPass` with XOR-encrypted `.data` tables populated inside `RuntimeKeyPool`'s `ReleaseBB`, dropping raw code-pointer tables and `.reloc` jump/call entries to zero across Windows COFF, Linux ELF `-fPIC`, and macOS ARM64 `-fPIC`.
+- Tagged original user instructions with `!kw.u` metadata before pipeline execution (and S-box byte-substitution masks with `!kw.nomba`, stripping both before module exit) so Clang release builds where LLVM discards value names (`shouldDiscardValueNames()`) no longer apply persistent quadratic chains and round-0 MBA over internal CFF/BCF/S-box plumbing while fixing round-1 nested MBA discovery in `strong` and `max`. Measured Clang 23.1.8 PE32+ steady-state latency dropped to `45.4 ns` (`5.66x`) on `light`, `353.3 ns` (`44.07x`) on `balanced`, and `387.6 ns` (`48.34x`) on `standard`, and binary size fell by ~2x.
+- Hardened 3-variable MBA synthesis (`MbaSubstitutionPass`) so `FullQuadKey::a2` guarantees `4 | a2` for exact 5-step 64-bit Hensel-Newton convergence, term `0` always loads `Z`, and every 2-term subset in each half rejects elementary 2-variable factorings (`(x & z) + (x | z)`), plus FNV-style multiply-XOR junk folding in `BogusControlFlowPass` (replacing self-cancelling XOR folding) and round-1 scratchpad isolation. Verified `0/6,770` strict SiMBA/quadratic-polynomial collapses, `0/12` Z3 opaque cracks, and `0` raw code-pointer tables across all five presets.
+
 ## v2.2.0
 
 - Fixed an LLVM 23 `X86AsmPrinter` segfault (`0xC0000005` via `MO_CImmediate` on `IMUL32rri`/`ADD32ri`) in `BogusControlFlowPass` caused by `APInt(bitWidth, val, false)` leaving unmasked upper 32 bits in `APInt::U.VAL` under NDEBUG builds; switched to `implicitTrunc = true` and dropped poison-generating flags (`nsw`/`nuw`/`exact`) in synthesized junk blocks.

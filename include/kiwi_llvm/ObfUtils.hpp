@@ -71,6 +71,7 @@ struct RuntimeKeyPool {
   llvm::GlobalVariable *SBoxS0GV = nullptr;
   llvm::GlobalVariable *SBoxS1GV = nullptr;
   llvm::Function *InitFn = nullptr;
+  llvm::BasicBlock *ReleaseBB = nullptr;
   std::array<uint64_t, kNumSlots> Values{};
   std::array<uint8_t, 256> SBoxVals{};
   bool Used = false;

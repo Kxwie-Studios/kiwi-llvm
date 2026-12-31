@@ -336,6 +336,7 @@ void ensureRuntimeKeyPool(Module &M, RuntimeKeyPool &Pool, std::mt19937_64 &rng)
   BasicBlock *CommitHdr = BasicBlock::Create(Ctx, "kdf.commit.hdr", InitFn);
   BasicBlock *CommitBody = BasicBlock::Create(Ctx, "kdf.commit.body", InitFn);
   BasicBlock *ReleaseBB = BasicBlock::Create(Ctx, "kdf.release", InitFn);
+  Pool.ReleaseBB = ReleaseBB;
   BasicBlock *SpinBB = BasicBlock::Create(Ctx, "spin", InitFn);
   BasicBlock *DoneBB = BasicBlock::Create(Ctx, "done", InitFn);
 
@@ -846,17 +847,25 @@ static Value *emitSBoxSubByte64(IRBuilder<> &B, Module &M, Value *V, unsigned By
   ArrayType *SBoxArrTy = ArrayType::get(I8, 256);
   Value *Zero64 = ConstantInt::get(I64, 0);
   unsigned Shift = (BytePos & 7u) * 8u;
+  unsigned NoMbaMd = Ctx.getMDKindID("kw.nomba");
+  MDNode *EmptyMd = MDNode::get(Ctx, {});
   Value *RawB = Shift ? B.CreateLShr(V, ConstantInt::get(I64, Shift), Name + ".sh") : V;
   Value *Idx = B.CreateAnd(RawB, ConstantInt::get(I64, 0xFF), Name + ".idx");
+  if (auto *II = dyn_cast<Instruction>(Idx)) II->setMetadata(NoMbaMd, EmptyMd);
   Value *P0 = B.CreateInBoundsGEP(SBoxArrTy, Pool.SBoxS0GV, {Zero64, Idx}, Name + ".p0");
   Value *P1 = B.CreateInBoundsGEP(SBoxArrTy, Pool.SBoxS1GV, {Zero64, Idx}, Name + ".p1");
   Value *S0 = B.CreateLoad(I8, P0, Name + ".s0");
   Value *S1 = B.CreateLoad(I8, P1, Name + ".s1");
-  Value *Sub = B.CreateZExt(B.CreateXor(S0, S1, Name + ".sx"), I64, Name + ".sz");
+  Value *XorS = B.CreateXor(S0, S1, Name + ".sx");
+  if (auto *XI = dyn_cast<Instruction>(XorS)) XI->setMetadata(NoMbaMd, EmptyMd);
+  Value *Sub = B.CreateZExt(XorS, I64, Name + ".sz");
   uint64_t ClearMask = ~(0xFFULL << Shift);
   Value *Cleared = B.CreateAnd(V, ConstantInt::get(I64, ClearMask), Name + ".clr");
+  if (auto *CI = dyn_cast<Instruction>(Cleared)) CI->setMetadata(NoMbaMd, EmptyMd);
   Value *Placed = Shift ? B.CreateShl(Sub, ConstantInt::get(I64, Shift), Name + ".pl") : Sub;
-  return B.CreateOr(Cleared, Placed, Name);
+  Value *Merged = B.CreateOr(Cleared, Placed, Name);
+  if (auto *MI = dyn_cast<Instruction>(Merged)) MI->setMetadata(NoMbaMd, EmptyMd);
+  return Merged;
 }
 
 static Value *emitSBoxSpnBijection64(IRBuilder<> &B, Module &M, Value *X, RuntimeKeyPool &Pool,

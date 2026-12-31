@@ -116,11 +116,19 @@ static Value *bounceThroughScratch(IRBuilder<> &B, Module &M, Value *Val, Value 
   }
   uint64_t SlotSalt = nextRand(rng) | 1ULL;
   uint64_t MemMask = nextRand(rng) | 1ULL;
-  Value *Slot = B.CreateAnd(B.CreateXor(Seed64, ConstantInt::get(I64, SlotSalt), "kw.m3.sx"),
+  Value *Val64 = (Ty == I64) ? Val : B.CreateZExt(Val, I64, "kw.m3.a64");
+  Value *MixA = B.CreateXor(Seed64, B.CreateLShr(Seed64, ConstantInt::get(I64, 7), "kw.m3.sr1"),
+                            "kw.m3.mx1");
+  Value *MixB = B.CreateXor(MixA, B.CreateLShr(Seed64, ConstantInt::get(I64, 19), "kw.m3.sr2"),
+                            "kw.m3.mx2");
+  Value *MixC = B.CreateXor(MixB, B.CreateXor(Val64, B.CreateLShr(Val64, ConstantInt::get(I64, 11),
+                                                                   "kw.m3.sr3"),
+                                              "kw.m3.mxv"),
+                            "kw.m3.mx3");
+  Value *Slot = B.CreateAnd(B.CreateXor(MixC, ConstantInt::get(I64, SlotSalt), "kw.m3.sx"),
                             ConstantInt::get(I64, 3), "kw.m3.sl");
   Value *MPtr =
       B.CreateInBoundsGEP(ScratchTy, MbaScratch, {ConstantInt::get(I64, 0), Slot}, "kw.m3.mp");
-  Value *Val64 = (Ty == I64) ? Val : B.CreateZExt(Val, I64, "kw.m3.a64");
   Value *EncMem = B.CreateXor(Val64, ConstantInt::get(I64, MemMask), "kw.m3.em");
   B.CreateStore(EncMem, MPtr, true);
   Value *RelMem = B.CreateLoad(I64, MPtr, true, "kw.m3.lm");
@@ -131,6 +139,7 @@ static Value *bounceThroughScratch(IRBuilder<> &B, Module &M, Value *Val, Value 
 
 static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode, Value *X, Value *Y,
                                      Value *Z, AllocaInst *MbaScratch, std::mt19937_64 &rng) {
+  if (isa<ConstantInt>(X) || isa<ConstantInt>(Y)) return nullptr;
   std::array<int, 8> Target{};
   for (int r = 0; r < 8; ++r) {
     int xv = (r >> 2) & 1;
@@ -162,8 +171,210 @@ static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode,
     int coeff;
   };
 
+  auto evalSliceTable = [](const std::vector<ChosenTerm> &Seq, size_t startIdx,
+                           size_t endIdx) -> std::array<int, 8> {
+    std::array<int, 8> Out{};
+    for (int r = 0; r < 8; ++r) {
+      int xv = (r >> 2) & 1;
+      int yv = (r >> 1) & 1;
+      int zv = r & 1;
+      int s = 0;
+      for (size_t k = startIdx; k <= endIdx && k < Seq.size(); ++k) {
+        const ChosenTerm &T = Seq[k];
+        int bit = 0;
+        if (T.isCompound) {
+          bit = evalCompoundBit(T.idx, xv, yv, zv);
+        } else {
+          switch (T.idx) {
+          case 0: bit = 1; break;
+          case 1: bit = zv; break;
+          case 2: bit = yv; break;
+          case 3: bit = yv & zv; break;
+          case 4: bit = xv; break;
+          case 5: bit = xv & zv; break;
+          case 6: bit = xv & yv; break;
+          default: bit = xv & yv & zv; break;
+          }
+        }
+        s += T.coeff * bit;
+      }
+      Out[r] = s;
+    }
+    return Out;
+  };
+
+  auto matchesElem2Var = [](const std::array<int, 8> &Tbl) -> bool {
+    bool AllConst = true;
+    for (int r = 1; r < 8; ++r) {
+      if (Tbl[r] != Tbl[0]) {
+        AllConst = false;
+        break;
+      }
+    }
+    if (AllConst) return true;
+    for (int v = 0; v < 3; ++v) {
+      for (int kind = 0; kind < 3; ++kind) {
+        bool Eq = true;
+        for (int r = 0; r < 8; ++r) {
+          int bit = (v == 0) ? ((r >> 2) & 1) : ((v == 1) ? ((r >> 1) & 1) : (r & 1));
+          int ev = (kind == 0) ? bit : ((kind == 1) ? -bit : (1 - bit));
+          if (Tbl[r] != ev) {
+            Eq = false;
+            break;
+          }
+        }
+        if (Eq) return true;
+      }
+    }
+    for (int p = 0; p < 3; ++p) {
+      for (int op = 0; op < 6; ++op) {
+        bool AllEq = true;
+        for (int r = 0; r < 8; ++r) {
+          int xv = (r >> 2) & 1;
+          int yv = (r >> 1) & 1;
+          int zv = r & 1;
+          int a = (p == 0) ? xv : ((p == 1) ? xv : yv);
+          int b = (p == 0) ? yv : ((p == 1) ? zv : zv);
+          int ev = 0;
+          switch (op) {
+          case 0: ev = a + b; break;
+          case 1: ev = a - b; break;
+          case 2: ev = b - a; break;
+          case 3: ev = a ^ b; break;
+          case 4: ev = a & b; break;
+          default: ev = a | b; break;
+          }
+          if (Tbl[r] != ev) {
+            AllEq = false;
+            break;
+          }
+        }
+        if (AllEq) return true;
+      }
+    }
+    return false;
+  };
+
+  auto hasAll3Vars = [](const std::array<int, 8> &T) -> bool {
+    bool DepZ = false;
+    bool DepY = false;
+    bool DepX = false;
+    for (int xy = 0; xy < 4; ++xy) {
+      if (T[xy * 2] != T[xy * 2 + 1]) DepZ = true;
+    }
+    for (int xz = 0; xz < 4; ++xz) {
+      int r0 = ((xz & 2) << 1) | (xz & 1);
+      if (T[r0] != T[r0 | 2]) DepY = true;
+    }
+    for (int yz = 0; yz < 4; ++yz) {
+      if (T[yz] != T[yz | 4]) DepX = true;
+    }
+    return DepX && DepY && DepZ;
+  };
+
+  auto countMobius = [](const std::array<int, 8> &T) -> unsigned {
+    int m0 = T[0];
+    int m1 = T[1] - T[0];
+    int m2 = T[2] - T[0];
+    int m3 = T[3] - T[2] - T[1] + T[0];
+    int m4 = T[4] - T[0];
+    int m5 = T[5] - T[4] - T[1] + T[0];
+    int m6 = T[6] - T[4] - T[2] + T[0];
+    int m7 = T[7] - T[6] - T[5] - T[3] + T[4] + T[2] + T[1] - T[0];
+    unsigned cnt = 0;
+    for (int v : {m0, m1, m2, m3, m4, m5, m6, m7}) {
+      if (v != 0) ++cnt;
+    }
+    return cnt;
+  };
+
+  auto termUsesZ = [&](const ChosenTerm &T) -> bool {
+    if (!T.isCompound) {
+      return (T.idx & 1u) != 0u;
+    }
+    for (int xy = 0; xy < 4; ++xy) {
+      int xv = (xy >> 1) & 1;
+      int yv = xy & 1;
+      if (evalCompoundBit(T.idx, xv, yv, 0) != evalCompoundBit(T.idx, xv, yv, 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto evalSingleTermTable = [&](const ChosenTerm &T) -> std::array<int, 8> {
+    std::array<int, 8> Out{};
+    for (int r = 0; r < 8; ++r) {
+      int xv = (r >> 2) & 1;
+      int yv = (r >> 1) & 1;
+      int zv = r & 1;
+      int bit = 0;
+      if (T.isCompound) {
+        bit = evalCompoundBit(T.idx, xv, yv, zv);
+      } else {
+        switch (T.idx) {
+        case 0: bit = 1; break;
+        case 1: bit = zv; break;
+        case 2: bit = yv; break;
+        case 3: bit = yv & zv; break;
+        case 4: bit = xv; break;
+        case 5: bit = xv & zv; break;
+        case 6: bit = xv & yv; break;
+        default: bit = xv & yv & zv; break;
+        }
+      }
+      Out[r] = T.coeff * bit;
+    }
+    return Out;
+  };
+
+  auto matchesElemOrNeg = [&](const std::array<int, 8> &T) -> bool {
+    if (matchesElem2Var(T)) return true;
+    std::array<int, 8> Neg{};
+    for (int r = 0; r < 8; ++r) Neg[r] = -T[r];
+    return matchesElem2Var(Neg);
+  };
+
+  auto splitHidesBothHalves = [&](const std::vector<ChosenTerm> &Seq, size_t splitEnd) -> bool {
+    if (splitEnd + 1 >= Seq.size()) return false;
+    if (!termUsesZ(Seq[0])) return false;
+    std::array<int, 8> Pre = evalSliceTable(Seq, 0, splitEnd);
+    std::array<int, 8> Post = evalSliceTable(Seq, splitEnd + 1, Seq.size() - 1);
+    if (!hasAll3Vars(Pre) || !hasAll3Vars(Post)) return false;
+    if (countMobius(Pre) < 5u || countMobius(Post) < 5u) return false;
+    for (size_t k = 1; k <= splitEnd; ++k) {
+      std::array<int, 8> Sub = evalSliceTable(Seq, 0, k);
+      if (matchesElemOrNeg(Sub)) return false;
+      if (hasAll3Vars(Sub) && countMobius(Sub) < 5u) return false;
+      if (k >= 2 && !hasAll3Vars(Sub)) return false;
+    }
+    for (size_t k = splitEnd + 1; k < Seq.size(); ++k) {
+      std::array<int, 8> Sub = evalSliceTable(Seq, splitEnd + 1, k);
+      if (matchesElemOrNeg(Sub)) return false;
+      if (hasAll3Vars(Sub) && countMobius(Sub) < 5u) return false;
+      if (k >= splitEnd + 2 && !hasAll3Vars(Sub)) return false;
+    }
+    auto checkHalfPairs = [&](size_t lo, size_t hi) -> bool {
+      for (size_t a = lo; a < hi; ++a) {
+        std::array<int, 8> Ta = evalSingleTermTable(Seq[a]);
+        for (size_t b = a + 1; b <= hi; ++b) {
+          std::array<int, 8> Tb = evalSingleTermTable(Seq[b]);
+          std::array<int, 8> Pair{};
+          for (int r = 0; r < 8; ++r) Pair[r] = Ta[r] + Tb[r];
+          if (matchesElemOrNeg(Pair)) return false;
+        }
+      }
+      return true;
+    };
+    if (!checkHalfPairs(0, splitEnd) || !checkHalfPairs(splitEnd + 1, Seq.size() - 1)) {
+      return false;
+    }
+    return true;
+  };
+
   std::vector<ChosenTerm> BestTerms;
-  for (unsigned attempt = 0; attempt < 12; ++attempt) {
+  size_t BarrierIdx = 0;
+  for (unsigned attempt = 0; attempt < 32 && BestTerms.empty(); ++attempt) {
     std::array<int, 8> Rem = Target;
     std::vector<ChosenTerm> Terms;
 
@@ -200,6 +411,8 @@ static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode,
       }
     }
 
+    if (Terms.size() < 5 || Terms.size() > 9) continue;
+
     bool Valid = true;
     for (int r = 0; r < 8; ++r) {
       int Sum = 0;
@@ -231,119 +444,23 @@ static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode,
     }
     if (!Valid) continue;
 
-    if (BestTerms.empty() || (Terms.size() >= 5 && Terms.size() <= 7)) {
-      BestTerms = std::move(Terms);
-      if (BestTerms.size() >= 5 && BestTerms.size() <= 7) break;
+    size_t SplitIdx = (Terms.size() - 1) / 2;
+    for (unsigned shuf = 0; shuf < 48; ++shuf) {
+      for (size_t i = Terms.size() - 1; i > 0; --i) {
+        size_t j = static_cast<size_t>(nextRand(rng) % (i + 1));
+        std::swap(Terms[i], Terms[j]);
+      }
+      if (splitHidesBothHalves(Terms, SplitIdx)) {
+        BestTerms = std::move(Terms);
+        BarrierIdx = SplitIdx;
+        break;
+      }
     }
   }
 
   if (BestTerms.empty()) return nullptr;
 
   Type *Ty = X->getType();
-  size_t BarrierIdx = (BestTerms.size() > 1) ? ((BestTerms.size() - 1) / 2) : 0;
-
-  auto evalSliceTable = [&](size_t startIdx, size_t endIdx) -> std::array<int, 8> {
-    std::array<int, 8> Out{};
-    for (int r = 0; r < 8; ++r) {
-      int xv = (r >> 2) & 1;
-      int yv = (r >> 1) & 1;
-      int zv = r & 1;
-      int s = 0;
-      for (size_t k = startIdx; k <= endIdx && k < BestTerms.size(); ++k) {
-        const ChosenTerm &T = BestTerms[k];
-        int bit = 0;
-        if (T.isCompound) {
-          bit = evalCompoundBit(T.idx, xv, yv, zv);
-        } else {
-          switch (T.idx) {
-          case 0: bit = 1; break;
-          case 1: bit = zv; break;
-          case 2: bit = yv; break;
-          case 3: bit = yv & zv; break;
-          case 4: bit = xv; break;
-          case 5: bit = xv & zv; break;
-          case 6: bit = xv & yv; break;
-          default: bit = xv & yv & zv; break;
-          }
-        }
-        s += T.coeff * bit;
-      }
-      Out[r] = s;
-    }
-    return Out;
-  };
-
-  auto matchesElem2Var = [](const std::array<int, 8> &Tbl, int fixX, int fixY) -> bool {
-    for (int p = 0; p < 3; ++p) {
-      for (int op = 0; op < 6; ++op) {
-        bool AllEq = true;
-        for (int r = 0; r < 8; ++r) {
-          int xv = (r >> 2) & 1;
-          int yv = (r >> 1) & 1;
-          int zv = r & 1;
-          if (fixX >= 0 && xv != fixX) continue;
-          if (fixY >= 0 && yv != fixY) continue;
-          int a = (p == 0) ? xv : ((p == 1) ? xv : yv);
-          int b = (p == 0) ? yv : ((p == 1) ? zv : zv);
-          int ev = 0;
-          switch (op) {
-          case 0: ev = a + b; break;
-          case 1: ev = a - b; break;
-          case 2: ev = b - a; break;
-          case 3: ev = a ^ b; break;
-          case 4: ev = a & b; break;
-          default: ev = a | b; break;
-          }
-          if (Tbl[r] != ev) {
-            AllEq = false;
-            break;
-          }
-        }
-        if (AllEq) return true;
-      }
-    }
-    return false;
-  };
-
-  int FixX = -1;
-  int FixY = -1;
-  if (auto *CX = dyn_cast<ConstantInt>(X)) {
-    if (CX->isZero()) FixX = 0;
-    else if (CX->isMinusOne()) FixX = 1;
-  }
-  if (auto *CY = dyn_cast<ConstantInt>(Y)) {
-    if (CY->isZero()) FixY = 0;
-    else if (CY->isMinusOne()) FixY = 1;
-  }
-
-  auto splitHidesBothHalves = [&](size_t splitEnd) -> bool {
-    std::array<int, 8> Pre = evalSliceTable(0, splitEnd);
-    bool DepZ = false;
-    for (int xy = 0; xy < 4; ++xy) {
-      if (Pre[xy * 2] != Pre[xy * 2 + 1]) {
-        DepZ = true;
-        break;
-      }
-    }
-    if (!DepZ) return false;
-    for (size_t k = 1; k <= splitEnd && k < BestTerms.size(); ++k) {
-      if (matchesElem2Var(evalSliceTable(0, k), FixX, FixY)) return false;
-    }
-    if (splitEnd + 1 < BestTerms.size()) {
-      for (size_t k = splitEnd + 1; k < BestTerms.size(); ++k) {
-        if (matchesElem2Var(evalSliceTable(splitEnd + 1, k), FixX, FixY)) return false;
-      }
-    }
-    return true;
-  };
-
-  for (unsigned shuf = 0; shuf < 48; ++shuf) {
-    for (size_t i = BestTerms.size() - 1; i > 0; --i) {
-      size_t j = static_cast<size_t>(nextRand(rng) % (i + 1));
-      std::swap(BestTerms[i], BestTerms[j]);
-    }
-    if (splitHidesBothHalves(BarrierIdx)) break;
-  }
 
   Value *Acc = nullptr;
 
@@ -469,7 +586,7 @@ static FullQuadKey makeFullQuadKey(unsigned Bits, std::mt19937_64 &rng) {
   K.a0 = (nextRand(rng) | 1ULL) & Mask;
   K.a1 = (nextRand(rng) | 1ULL) & Mask;
   K.invA1 = modInv64(K.a1) & Mask;
-  K.a2 = ((nextRand(rng) & ~1ULL) | 2ULL) & Mask;
+  K.a2 = ((nextRand(rng) & ~3ULL) | 4ULL) & Mask;
   K.twoA2 = (K.a2 << 1) & Mask;
   return K;
 }
@@ -483,7 +600,8 @@ static Value *encodeFullQuad(IRBuilder<> &B, Module &M, Value *X, const FullQuad
   return insertOpaqueBarrier(B, M, Enc, "kw.fq.eb");
 }
 
-static Value *decodeFullQuad(IRBuilder<> &B, Module &M, Value *Y, const FullQuadKey &K) {
+static Value *decodeFullQuad(IRBuilder<> &B, Module &M, Value *Y, const FullQuadKey &K,
+                             AllocaInst *MbaScratch, std::mt19937_64 &rng) {
   Type *Ty = Y->getType();
   Constant *CA0 = ConstantInt::get(Ty, K.a0);
   Constant *CA1 = ConstantInt::get(Ty, K.a1);
@@ -494,7 +612,7 @@ static Value *decodeFullQuad(IRBuilder<> &B, Module &M, Value *Y, const FullQuad
 
   Value *U = B.CreateMul(B.CreateSub(Y, CA0, "kw.fq.du"), CInvA1, "kw.fq.u0");
   Value *V = CInvA1;
-  unsigned Steps = (K.bits <= 16) ? 4u : ((K.bits <= 32) ? 5u : 6u);
+  unsigned Steps = (K.bits <= 16) ? 3u : ((K.bits <= 32) ? 4u : 5u);
   for (unsigned s = 0; s < Steps; ++s) {
     Value *Df = B.CreateAdd(CA1, B.CreateMul(C2A2, U, "kw.fq.dm"), "kw.fq.df");
     Value *DfV = B.CreateMul(Df, V, "kw.fq.dv");
@@ -506,7 +624,7 @@ static Value *decodeFullQuad(IRBuilder<> &B, Module &M, Value *Y, const FullQuad
     Value *Err = B.CreateSub(Pu, Y, "kw.fq.err");
     U = B.CreateSub(U, B.CreateMul(Err, V, "kw.fq.corr"), "kw.fq.u");
     if (s == Steps / 2u) {
-      U = insertOpaqueBarrier(B, M, U, "kw.fq.mb");
+      U = bounceThroughScratch(B, M, U, Y, MbaScratch, rng);
     }
   }
   return U;
@@ -571,8 +689,14 @@ static Value *decodeArxBijection(IRBuilder<> &B, Value *Y, const ArxBijectionKey
 
 static unsigned encodePersistentChains(Function &F, Module &M, unsigned densityPct,
                                        const DominatorTree &DT, AllocaInst *MbaScratch,
+                                       unsigned UserMdKind, bool HasUserTags,
                                        std::mt19937_64 &rng) {
   unsigned EncodedOps = 0;
+
+  auto isUserCandidate = [&](const Instruction *I) -> bool {
+    if (HasUserTags) return I->getMetadata(UserMdKind) != nullptr;
+    return !I->getName().starts_with("kw.");
+  };
 
   struct PlannedChain {
     SmallVector<BinaryOperator *, 6> Ops;
@@ -595,6 +719,7 @@ static unsigned encodePersistentChains(Function &F, Module &M, unsigned densityP
 
     for (BinaryOperator *Start : Candidates) {
       if (Consumed.count(Start)) continue;
+      if (!isUserCandidate(Start)) continue;
       if (Start->getOperand(0) == Start || Start->getOperand(1) == Start) continue;
       Type *Ty = Start->getType();
       if (!Ty->isIntegerTy()) continue;
@@ -617,7 +742,7 @@ static unsigned encodePersistentChains(Function &F, Module &M, unsigned densityP
       while (Chain.size() < 5 && Cur->hasOneUse()) {
         auto *NextBO = dyn_cast<BinaryOperator>(*Cur->user_begin());
         if (!NextBO || NextBO->getParent() != &BB || Consumed.count(NextBO) ||
-            InChain.count(NextBO)) {
+            InChain.count(NextBO) || !isUserCandidate(NextBO)) {
           break;
         }
         if (NextBO->getOperand(0) == NextBO || NextBO->getOperand(1) == NextBO) break;
@@ -659,6 +784,9 @@ static unsigned encodePersistentChains(Function &F, Module &M, unsigned densityP
 
       auto encInput = [&](IRBuilder<> &B, Value *V) -> Value * {
         Value *E = B.CreateAdd(B.CreateMul(V, CA, "kw.ch.am"), CB, "kw.ch.ae");
+        if (!isa<ConstantInt>(V)) {
+          return bounceThroughScratch(B, M, E, V, MbaScratch, rng);
+        }
         return insertOpaqueBarrier(B, M, E, "kw.ch.ab");
       };
 
@@ -709,7 +837,7 @@ static unsigned encodePersistentChains(Function &F, Module &M, unsigned densityP
       BinaryOperator *Sink = Chain.back();
       IRBuilder<> SB(Sink);
       Value *BouncedMask = bounceThroughScratch(SB, M, EncodedMask, EncPrev, MbaScratch, rng);
-      Value *RecMask = UseQuadBoundary ? decodeFullQuad(SB, M, BouncedMask, QKey)
+      Value *RecMask = UseQuadBoundary ? decodeFullQuad(SB, M, BouncedMask, QKey, MbaScratch, rng)
                                        : decodeArxBijection(SB, BouncedMask, AKey);
       Value *BouncedEnc = bounceThroughScratch(SB, M, EncPrev, RecMask, MbaScratch, rng);
       Value *Unmasked = MaskSignPos ? SB.CreateSub(BouncedEnc, RecMask, "kw.ch.um")
@@ -780,6 +908,26 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
 
   DominatorTree DT(F);
 
+  unsigned UserMdKind = M.getContext().getMDKindID("kw.u");
+  unsigned NoMbaMdKind = M.getContext().getMDKindID("kw.nomba");
+  bool HasUserTags = false;
+  SmallPtrSet<Instruction *, 32> PreMbaOps;
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      if (I.getMetadata(UserMdKind) != nullptr) {
+        HasUserTags = true;
+      }
+      if (isa<BinaryOperator>(I)) {
+        PreMbaOps.insert(&I);
+      }
+    }
+  }
+
+  auto isUserOp = [&](const Instruction &I) -> bool {
+    if (HasUserTags) return I.getMetadata(UserMdKind) != nullptr;
+    return !I.getName().starts_with("kw.");
+  };
+
   AllocaInst *MbaScratch = nullptr;
   auto ensureMbaScratch = [&]() -> AllocaInst * {
     if (MbaScratch || F.empty() || F.isPresplitCoroutine()) return MbaScratch;
@@ -791,7 +939,8 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
     return MbaScratch;
   };
 
-  TotalSubs += encodePersistentChains(F, M, std::min(densityPct, 75u), DT, ensureMbaScratch(), rng);
+  TotalSubs += encodePersistentChains(F, M, std::min(densityPct, 75u), DT, ensureMbaScratch(),
+                                      UserMdKind, HasUserTags, rng);
 
   {
     std::vector<SelectInst *> Selects;
@@ -801,7 +950,7 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
     for (BasicBlock &BB : F) {
       if (!DT.isReachableFromEntry(&BB)) continue;
       for (Instruction &I : BB) {
-        if (I.getName().starts_with("kw.")) continue;
+        if (!isUserOp(I)) continue;
         if (auto *SI = dyn_cast<SelectInst>(&I)) {
           Type *Ty = SI->getType();
           if (Ty->isIntegerTy() && !Ty->isIntegerTy(1) && Ty->getIntegerBitWidth() <= 64 &&
@@ -865,8 +1014,9 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
 
       Value *X = Mul->getOperand(0);
       Value *P1 = B.CreateMul(X, ConstantInt::get(Ty, C1), "kw.mba.m1");
+      Value *P1Bar = bounceThroughScratch(B, M, P1, X, ensureMbaScratch(), rng);
       Value *P2 = B.CreateMul(X, ConstantInt::get(Ty, C2), "kw.mba.m2");
-      Value *Sum = B.CreateAdd(P1, P2, "kw.mba.msum");
+      Value *Sum = B.CreateAdd(P1Bar, P2, "kw.mba.msum");
       Mul->replaceAllUsesWith(Sum);
       Mul->eraseFromParent();
       ++TotalSubs;
@@ -887,6 +1037,15 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
         GEP->setOperand(1, ObfIdx);
         ++TotalSubs;
         --GepBudget;
+      }
+    }
+  }
+
+  SmallPtrSet<Instruction *, 32> PreRound0Snapshot;
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      if (isa<BinaryOperator>(I)) {
+        PreRound0Snapshot.insert(&I);
       }
     }
   }
@@ -917,16 +1076,24 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
         }
 
         if (round == 0) {
-          bool isObfOp = BO->getName().starts_with("kw.");
-          if (isObfOp) {
-            obfOps.push_back(BO);
-          } else if ((nextRand(rng) % 100ULL) < densityPct) {
-            userOps.push_back(BO);
+          if (!PreMbaOps.count(BO)) continue;
+          if (BO->getMetadata(NoMbaMdKind) != nullptr) continue;
+          if (isUserOp(*BO)) {
+            if ((nextRand(rng) % 100ULL) < densityPct) {
+              userOps.push_back(BO);
+            }
+          } else {
+            unsigned ObfProb = (densityPct >= 90u) ? 20u : std::max(6u, densityPct / 8u);
+            if ((nextRand(rng) % 100ULL) < ObfProb) {
+              obfOps.push_back(BO);
+            }
           }
         } else {
-          unsigned NestedProb = (round == 1) ? 35u : 20u;
-          if ((BO->getName().starts_with("kw.mba.") || BO->getName().starts_with("kw.m3.")) &&
-              (nextRand(rng) % 100ULL) < NestedProb) {
+          unsigned NestedProb = (round == 1) ? 25u : 15u;
+          bool isMbaBorn = !PreRound0Snapshot.count(BO) ||
+                           BO->getName().starts_with("kw.mba.") ||
+                           BO->getName().starts_with("kw.m3.");
+          if (isMbaBorn && (nextRand(rng) % 100ULL) < NestedProb) {
             obfOps.push_back(BO);
           }
         }
@@ -940,9 +1107,14 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
       if (worklist.size() >= Budget) break;
       worklist.push_back(BO);
     }
+    unsigned ObfCap = (round == 0)
+                          ? ((densityPct >= 90u) ? 160u : 80u)
+                          : ((round == 1) ? 160u : 96u);
+    unsigned ObfAdded = 0;
     for (BinaryOperator *BO : obfOps) {
-      if (worklist.size() >= Budget) break;
+      if (worklist.size() >= Budget || ObfAdded >= ObfCap) break;
       worklist.push_back(BO);
+      ++ObfAdded;
     }
 
     for (BinaryOperator *BO : worklist) {
@@ -970,9 +1142,12 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
           }
           return insertOpaqueBarrier(B, M, V, N);
         };
+        if (round >= 1 && !isa<ConstantInt>(LHS)) {
+          LHS = bar(LHS, "kw.mba.rl");
+        }
         switch (BO->getOpcode()) {
         case Instruction::Add: {
-          unsigned v = static_cast<unsigned>(nextRand(rng) % 5u);
+          unsigned v = static_cast<unsigned>(nextRand(rng) % 3u);
           if (v == 0) {
             Value *XorV = B.CreateXor(LHS, RHS, "kw.mba.x");
             Value *AndV = B.CreateAnd(LHS, RHS, "kw.mba.a");
@@ -982,38 +1157,23 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
             Value *OrV = B.CreateOr(LHS, RHS, "kw.mba.o");
             Value *AndV = B.CreateAnd(LHS, RHS, "kw.mba.a");
             Replacement = B.CreateAdd(bar(OrV, "kw.mba.b"), AndV, "kw.mba.add1");
-          } else if (v == 2) {
+          } else {
             Value *OrV = B.CreateOr(LHS, RHS, "kw.mba.o");
             Value *ShlV = B.CreateShl(OrV, ConstantInt::get(Ty, 1), "kw.mba.s");
             Value *XorV = B.CreateXor(LHS, RHS, "kw.mba.x");
             Replacement = B.CreateSub(bar(ShlV, "kw.mba.b"), XorV, "kw.mba.add2");
-          } else if (v == 3) {
-            Value *NotR = B.CreateNot(RHS, "kw.mba.not");
-            Value *Diff1 = B.CreateSub(LHS, bar(NotR, "kw.mba.b"), "kw.mba.d1");
-            Replacement = B.CreateSub(Diff1, ConstantInt::get(Ty, 1), "kw.mba.add3");
-          } else {
-            Value *NotR = B.CreateNot(RHS, "kw.mba.not");
-            Value *XNot = B.CreateXor(LHS, NotR, "kw.mba.xn");
-            Value *OrV = B.CreateOr(LHS, RHS, "kw.mba.o");
-            Value *ShlV = B.CreateShl(OrV, ConstantInt::get(Ty, 1), "kw.mba.s");
-            Value *Sum = B.CreateAdd(bar(XNot, "kw.mba.b"), ShlV, "kw.mba.sum");
-            Replacement = B.CreateAdd(Sum, ConstantInt::get(Ty, 1), "kw.mba.add4");
           }
           break;
         }
         case Instruction::Sub: {
-          unsigned v = static_cast<unsigned>(nextRand(rng) % 4u);
+          unsigned v = static_cast<unsigned>(nextRand(rng) % 3u);
           if (v == 0) {
-            Value *NotR = B.CreateNot(RHS, "kw.mba.not");
-            Value *Sum1 = B.CreateAdd(LHS, bar(NotR, "kw.mba.b"), "kw.mba.s1");
-            Replacement = B.CreateAdd(Sum1, ConstantInt::get(Ty, 1), "kw.mba.sub0");
-          } else if (v == 1) {
             Value *XorV = B.CreateXor(LHS, RHS, "kw.mba.x");
             Value *NotL = B.CreateNot(LHS, "kw.mba.nl");
             Value *AndV = B.CreateAnd(NotL, RHS, "kw.mba.a");
             Value *ShlV = B.CreateShl(AndV, ConstantInt::get(Ty, 1), "kw.mba.s");
             Replacement = B.CreateSub(bar(XorV, "kw.mba.b"), ShlV, "kw.mba.sub1");
-          } else if (v == 2) {
+          } else if (v == 1) {
             Value *NotR = B.CreateNot(RHS, "kw.mba.nr");
             Value *NotL = B.CreateNot(LHS, "kw.mba.nl");
             Value *LTerm = B.CreateAnd(LHS, NotR, "kw.mba.lt");
@@ -1104,6 +1264,13 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
       }
 
       if (Replacement) {
+        if (round >= 1 && !Ty->isVectorTy() && Ty->isIntegerTy() &&
+            Ty->getIntegerBitWidth() <= 64) {
+          AllocaInst *PostScratch = ensureMbaScratch();
+          if (PostScratch) {
+            Replacement = bounceThroughScratch(B, M, Replacement, RHS, PostScratch, rng);
+          }
+        }
         BO->replaceAllUsesWith(Replacement);
         BO->eraseFromParent();
         ++TotalSubs;

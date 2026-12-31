@@ -107,9 +107,11 @@ unsigned runIndirectBranching(Function &F, Module &M, RuntimeKeyPool &Pool, std:
   if ((Branches.empty() && Switches.empty()) || Targets.size() < 2) return 0;
 
   LLVMContext &Ctx = F.getContext();
+  Type *I8 = Type::getInt8Ty(Ctx);
   Type *I32 = Type::getInt32Ty(Ctx);
   Type *I64 = Type::getInt64Ty(Ctx);
 
+  BasicBlock *AnchorBB = Targets[0];
   BasicBlock *TrapBB = BasicBlock::Create(Ctx, "kw.ibr.trap", &F);
   new UnreachableInst(Ctx, TrapBB);
   Targets.push_back(TrapBB);
@@ -119,23 +121,33 @@ unsigned runIndirectBranching(Function &F, Module &M, RuntimeKeyPool &Pool, std:
     std::swap(Targets[i], Targets[j]);
   }
 
+  unsigned TblPoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
+  uint32_t TblBaseKey32 = static_cast<uint32_t>(Pool.Values[TblPoolSlot]);
+  uint32_t TblSalt32 = static_cast<uint32_t>(nextRand(rng) | 1u);
+  uint32_t TblMask32 = TblBaseKey32 + TblSalt32;
+
+  Constant *AnchorAddr = BlockAddress::get(&F, AnchorBB);
+  Constant *AnchorInt64 = ConstantExpr::getPtrToInt(AnchorAddr, I64);
+
   DenseMap<BasicBlock *, uint32_t> IndexMap;
   IndexMap.reserve(static_cast<unsigned>(Targets.size()));
   std::vector<Constant *> TableElems;
   TableElems.reserve(Targets.size());
 
-  Type *PtrTy = BlockAddress::get(&F, Targets[0])->getType();
   for (size_t i = 0; i < Targets.size(); ++i) {
     IndexMap[Targets[i]] = static_cast<uint32_t>(i);
-    TableElems.push_back(BlockAddress::get(&F, Targets[i]));
+    Constant *DstInt64 = ConstantExpr::getPtrToInt(BlockAddress::get(&F, Targets[i]), I64);
+    Constant *Diff64 = ConstantExpr::getSub(DstInt64, AnchorInt64);
+    Constant *Diff32 = ConstantExpr::getTrunc(Diff64, I32);
+    TableElems.push_back(ConstantExpr::getAdd(Diff32, ConstantInt::get(I32, TblMask32)));
   }
 
-  ArrayType *ArrTy = ArrayType::get(PtrTy, TableElems.size());
+  ArrayType *ArrTy = ArrayType::get(I32, TableElems.size());
   Constant *ArrInit = ConstantArray::get(ArrTy, TableElems);
   std::string TableName = "kw.ibr.tbl." + toHex64(fnv1a64(F.getName()) ^ nextRand(rng));
   auto *TableGV =
       new GlobalVariable(M, ArrTy, true, GlobalValue::InternalLinkage, ArrInit, TableName);
-  TableGV->setAlignment(Align(8));
+  TableGV->setAlignment(Align(4));
 
   AllocaInst *IbrScratch = nullptr;
   if (!F.isPresplitCoroutine()) {
@@ -150,8 +162,8 @@ unsigned runIndirectBranching(Function &F, Module &M, RuntimeKeyPool &Pool, std:
   for (BranchInst *Br : Branches) {
     BasicBlock *ParentBB = Br->getParent();
     IRBuilder<> B(Br);
-    unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
-    uint32_t BaseKey32 = static_cast<uint32_t>(Pool.Values[PoolSlot]);
+    unsigned PoolSlot = TblPoolSlot;
+    uint32_t BaseKey32 = TblBaseKey32;
     uint32_t SiteSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
     uint32_t Mask32 = BaseKey32 + SiteSalt;
 
@@ -183,7 +195,12 @@ unsigned runIndirectBranching(Function &F, Module &M, RuntimeKeyPool &Pool, std:
     Value *RealIdx = emitMbaXor32(B, M, EncIdx, KeyMixed, IbrScratch, rng);
     Value *Idx64 = B.CreateZExt(RealIdx, I64, "kw.ibr.idx64");
     Value *SlotPtr = B.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.ibr.slot");
-    LoadInst *TargetAddr = B.CreateLoad(PtrTy, SlotPtr, "kw.ibr.dst");
+    LoadInst *EncOff32 = B.CreateLoad(I32, SlotPtr, "kw.ibr.eoff");
+    Value *TblK32 = B.CreateAdd(Key32, ConstantInt::get(I32, TblSalt32), "kw.ibr.tkm");
+    Value *Off32 = B.CreateSub(EncOff32, TblK32, "kw.ibr.off32");
+    Value *Off64 = B.CreateSExt(Off32, I64, "kw.ibr.off64");
+    Value *AnchorBar = insertOpaqueBarrier(B, M, AnchorAddr, "kw.ibr.anc");
+    Value *TargetAddr = B.CreateGEP(I8, AnchorBar, Off64, "kw.ibr.dst");
 
     IndirectBrInst *IBR = B.CreateIndirectBr(TargetAddr, 2);
     if (DistinctCond) {
@@ -201,8 +218,8 @@ unsigned runIndirectBranching(Function &F, Module &M, RuntimeKeyPool &Pool, std:
   for (SwitchInst *Sw : Switches) {
     BasicBlock *ParentBB = Sw->getParent();
     IRBuilder<> B(Sw);
-    unsigned PoolSlot = static_cast<unsigned>(nextRand(rng) % RuntimeKeyPool::kNumSlots);
-    uint32_t BaseKey32 = static_cast<uint32_t>(Pool.Values[PoolSlot]);
+    unsigned PoolSlot = TblPoolSlot;
+    uint32_t BaseKey32 = TblBaseKey32;
     uint32_t SiteSalt = static_cast<uint32_t>(nextRand(rng) | 1u);
     uint32_t Mask32 = BaseKey32 + SiteSalt;
 
@@ -245,7 +262,12 @@ unsigned runIndirectBranching(Function &F, Module &M, RuntimeKeyPool &Pool, std:
     Value *RealIdx = emitMbaXor32(B, M, EncIdx, KeyMixed, IbrScratch, rng);
     Value *Idx64 = B.CreateZExt(RealIdx, I64, "kw.ibr.idx64");
     Value *SlotPtr = B.CreateInBoundsGEP(ArrTy, TableGV, {Zero64, Idx64}, "kw.ibr.slot");
-    LoadInst *TargetAddr = B.CreateLoad(PtrTy, SlotPtr, "kw.ibr.dst");
+    LoadInst *EncOff32 = B.CreateLoad(I32, SlotPtr, "kw.ibr.eoff");
+    Value *TblK32 = B.CreateAdd(Key32, ConstantInt::get(I32, TblSalt32), "kw.ibr.tkm");
+    Value *Off32 = B.CreateSub(EncOff32, TblK32, "kw.ibr.off32");
+    Value *Off64 = B.CreateSExt(Off32, I64, "kw.ibr.off64");
+    Value *AnchorBar = insertOpaqueBarrier(B, M, AnchorAddr, "kw.ibr.anc");
+    Value *TargetAddr = B.CreateGEP(I8, AnchorBar, Off64, "kw.ibr.dst");
 
     IndirectBrInst *IBR =
         B.CreateIndirectBr(TargetAddr, static_cast<unsigned>(UniqueSuccs.size() + 1));
