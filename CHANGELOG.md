@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.4.0
+
+- Hardened 3-variable MBA synthesis (`MbaSubstitutionPass`) with `countMobius >= 6` split filtering, head-coupled degree-2 nonlinear biases (`buildNonlinearBias`, `shl 1` for `+-2` coefficients), and dynamic nonlinear masking (`(seed ^ mask) * (seed | 1)`) inside 6-variant polymorphic `bounceThroughScratch`, dropping strict SiMBA2/3/4 and degree-2 polynomial collapses to `0/3,242` across all five presets (`light`, `balanced`, `standard`, `strong`, `max`).
+- Added 3-family polymorphic `emitBijectionOpaqueTrue` (`ObfUtils`, randomizing S-box byte positions and 8 SPN round variants alongside disguised-twin Rivest and Feistel families) and 4-variant polymorphic CFF state evolution (`emitSplitXor32` / `emitDiffUncond` in `ControlFlowFlatteningPass`), cutting structural basic-block clone rates to `0%-2%` with `0.9886` cross-seed Jaccard distance.
+- Tuned `strong` and `max` preset budgets (`PassConfig`), cutting Clang 23.1.8 PE32+ steady-state latency over 5x (`strong` `841 ns`, `max` `806 ns`) and shrinking output binary size (`~502 KB` vs `686 KB`) while keeping `0/12` Z3 cracks, `0` raw code-pointer tables, and `0` constant/string leaks.
+
 ## v2.3.0
 
 - Replaced raw `BlockAddress` pointer tables in `ControlFlowFlatteningPass` and `IndirectBranchPass` with key-masked 32-bit anchor-relative offset tables (`[N x i32]` over power-of-2 padded CFF hubs, removing the per-dispatch `urem` division), and replaced static `.rdata` callee tables in `IndirectCallPass` with XOR-encrypted `.data` tables populated inside `RuntimeKeyPool`'s `ReleaseBB`, dropping raw code-pointer tables and `.reloc` jump/call entries to zero across Windows COFF, Linux ELF `-fPIC`, and macOS ARM64 `-fPIC`.

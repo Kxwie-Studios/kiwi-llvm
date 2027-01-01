@@ -116,23 +116,51 @@ static Value *bounceThroughScratch(IRBuilder<> &B, Module &M, Value *Val, Value 
   }
   uint64_t SlotSalt = nextRand(rng) | 1ULL;
   uint64_t MemMask = nextRand(rng) | 1ULL;
+  uint64_t SeedMul = (nextRand(rng) | 1ULL) | 0x10001ULL;
+  unsigned S1 = 5u + static_cast<unsigned>(nextRand(rng) % 21u);
+  unsigned Variant = static_cast<unsigned>(nextRand(rng) % 6u);
   Value *Val64 = (Ty == I64) ? Val : B.CreateZExt(Val, I64, "kw.m3.a64");
-  Value *MixA = B.CreateXor(Seed64, B.CreateLShr(Seed64, ConstantInt::get(I64, 7), "kw.m3.sr1"),
-                            "kw.m3.mx1");
-  Value *MixB = B.CreateXor(MixA, B.CreateLShr(Seed64, ConstantInt::get(I64, 19), "kw.m3.sr2"),
-                            "kw.m3.mx2");
-  Value *MixC = B.CreateXor(MixB, B.CreateXor(Val64, B.CreateLShr(Val64, ConstantInt::get(I64, 11),
-                                                                   "kw.m3.sr3"),
-                                              "kw.m3.mxv"),
-                            "kw.m3.mx3");
-  Value *Slot = B.CreateAnd(B.CreateXor(MixC, ConstantInt::get(I64, SlotSalt), "kw.m3.sx"),
-                            ConstantInt::get(I64, 3), "kw.m3.sl");
+  bool UseAddMask = (Variant & 1u) != 0u;
+  Value *DynMask = B.CreateMul(
+      B.CreateXor(Seed64, ConstantInt::get(I64, MemMask), "kw.m3.dk1"),
+      B.CreateOr(Seed64, ConstantInt::get(I64, 1ULL), "kw.m3.dk2"), "kw.m3.dm0");
+  Value *EncMem = UseAddMask ? B.CreateAdd(Val64, DynMask, "kw.m3.em")
+                             : B.CreateXor(Val64, DynMask, "kw.m3.em");
+  Value *SeedSh = B.CreateLShr(Seed64, ConstantInt::get(I64, S1), "kw.m3.sr");
+  Value *Mix = nullptr;
+  switch (Variant) {
+  case 0:
+    Mix = B.CreateXor(SeedSh, ConstantInt::get(I64, SlotSalt), "kw.m3.mx");
+    break;
+  case 1:
+    Mix = B.CreateAdd(B.CreateMul(SeedSh, ConstantInt::get(I64, SeedMul), "kw.m3.sm"),
+                      ConstantInt::get(I64, SlotSalt), "kw.m3.mx");
+    break;
+  case 2:
+    Mix = B.CreateXor(B.CreateLShr(EncMem, ConstantInt::get(I64, S1), "kw.m3.vs"),
+                      B.CreateAdd(SeedSh, ConstantInt::get(I64, SlotSalt), "kw.m3.sa"), "kw.m3.mx");
+    break;
+  case 3:
+    Mix = B.CreateSub(B.CreateMul(Seed64, ConstantInt::get(I64, SeedMul), "kw.m3.sm"),
+                      B.CreateLShr(EncMem, ConstantInt::get(I64, S1), "kw.m3.vs"), "kw.m3.mx");
+    break;
+  case 4:
+    Mix = B.CreateAdd(B.CreateLShr(EncMem, ConstantInt::get(I64, S1), "kw.m3.vs"),
+                      B.CreateXor(SeedSh, ConstantInt::get(I64, SlotSalt), "kw.m3.sx"), "kw.m3.mx");
+    break;
+  default:
+    Mix = B.CreateLShr(B.CreateAdd(B.CreateMul(Seed64, ConstantInt::get(I64, SeedMul), "kw.m3.sm"),
+                                   ConstantInt::get(I64, SlotSalt), "kw.m3.ss"),
+                       ConstantInt::get(I64, S1), "kw.m3.mx");
+    break;
+  }
+  Value *Slot = B.CreateAnd(Mix, ConstantInt::get(I64, 3), "kw.m3.sl");
   Value *MPtr =
       B.CreateInBoundsGEP(ScratchTy, MbaScratch, {ConstantInt::get(I64, 0), Slot}, "kw.m3.mp");
-  Value *EncMem = B.CreateXor(Val64, ConstantInt::get(I64, MemMask), "kw.m3.em");
   B.CreateStore(EncMem, MPtr, true);
   Value *RelMem = B.CreateLoad(I64, MPtr, true, "kw.m3.lm");
-  Value *Dec64 = B.CreateXor(RelMem, ConstantInt::get(I64, MemMask), "kw.m3.dm");
+  Value *Dec64 = UseAddMask ? B.CreateSub(RelMem, DynMask, "kw.m3.dm")
+                            : B.CreateXor(RelMem, DynMask, "kw.m3.dm");
   Value *Out = (Ty == I64) ? Dec64 : B.CreateTrunc(Dec64, Ty, "kw.m3.tr");
   return insertOpaqueBarrier(B, M, Out, "kw.m3.bar");
 }
@@ -341,17 +369,17 @@ static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode,
     std::array<int, 8> Pre = evalSliceTable(Seq, 0, splitEnd);
     std::array<int, 8> Post = evalSliceTable(Seq, splitEnd + 1, Seq.size() - 1);
     if (!hasAll3Vars(Pre) || !hasAll3Vars(Post)) return false;
-    if (countMobius(Pre) < 5u || countMobius(Post) < 5u) return false;
+    if (countMobius(Pre) < 6u || countMobius(Post) < 6u) return false;
     for (size_t k = 1; k <= splitEnd; ++k) {
       std::array<int, 8> Sub = evalSliceTable(Seq, 0, k);
       if (matchesElemOrNeg(Sub)) return false;
-      if (hasAll3Vars(Sub) && countMobius(Sub) < 5u) return false;
+      if (hasAll3Vars(Sub) && countMobius(Sub) < 6u) return false;
       if (k >= 2 && !hasAll3Vars(Sub)) return false;
     }
     for (size_t k = splitEnd + 1; k < Seq.size(); ++k) {
       std::array<int, 8> Sub = evalSliceTable(Seq, splitEnd + 1, k);
       if (matchesElemOrNeg(Sub)) return false;
-      if (hasAll3Vars(Sub) && countMobius(Sub) < 5u) return false;
+      if (hasAll3Vars(Sub) && countMobius(Sub) < 6u) return false;
       if (k >= splitEnd + 2 && !hasAll3Vars(Sub)) return false;
     }
     auto checkHalfPairs = [&](size_t lo, size_t hi) -> bool {
@@ -374,7 +402,7 @@ static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode,
 
   std::vector<ChosenTerm> BestTerms;
   size_t BarrierIdx = 0;
-  for (unsigned attempt = 0; attempt < 32 && BestTerms.empty(); ++attempt) {
+  for (unsigned attempt = 0; attempt < 64 && BestTerms.empty(); ++attempt) {
     std::array<int, 8> Rem = Target;
     std::vector<ChosenTerm> Terms;
 
@@ -445,7 +473,7 @@ static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode,
     if (!Valid) continue;
 
     size_t SplitIdx = (Terms.size() - 1) / 2;
-    for (unsigned shuf = 0; shuf < 48; ++shuf) {
+    for (unsigned shuf = 0; shuf < 64; ++shuf) {
       for (size_t i = Terms.size() - 1; i > 0; --i) {
         size_t j = static_cast<size_t>(nextRand(rng) % (i + 1));
         std::swap(Terms[i], Terms[j]);
@@ -462,31 +490,51 @@ static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode,
 
   Type *Ty = X->getType();
 
-  Value *Acc = nullptr;
+  unsigned QForm = static_cast<unsigned>(nextRand(rng) % 4u);
+  bool QFlipSign = (nextRand(rng) & 1ULL) != 0ULL;
+  auto buildNonlinearBias = [&](bool AltForm) -> Value * {
+    Value *XIn = AltForm ? insertOpaqueBarrier(B, M, X, "kw.m3.qx") : X;
+    Value *YIn = AltForm ? insertOpaqueBarrier(B, M, Y, "kw.m3.qy") : Y;
+    Value *ZIn = AltForm ? insertOpaqueBarrier(B, M, Z, "kw.m3.qz") : Z;
+    Value *U = nullptr;
+    Value *V = nullptr;
+    switch (QForm) {
+    case 0:
+      U = B.CreateXor(XIn, ZIn, "kw.m3.qu");
+      V = U;
+      break;
+    case 1:
+      U = B.CreateOr(XIn, ZIn, "kw.m3.qu");
+      V = B.CreateXor(YIn, ZIn, "kw.m3.qv");
+      break;
+    case 2:
+      U = B.CreateXor(XIn, YIn, "kw.m3.qu");
+      V = B.CreateOr(XIn, ZIn, "kw.m3.qv");
+      break;
+    default:
+      U = B.CreateAdd(XIn, ZIn, "kw.m3.qu");
+      V = B.CreateOr(YIn, ConstantInt::get(Ty, 1), "kw.m3.qv");
+      break;
+    }
+    return B.CreateMul(U, V, "kw.m3.q");
+  };
 
-  for (size_t i = 0; i < BestTerms.size(); ++i) {
-    const ChosenTerm &T = BestTerms[i];
-    Value *TermVal = T.isCompound ? emitCompoundExpr(B, T.idx, X, Y, Z)
-                                  : emitBasisTerm(B, T.idx, X, Y, Z);
-    int c = T.coeff;
-    if (!Acc) {
-      if (c == 1) {
-        Acc = TermVal;
-      } else if (c == -1) {
-        Acc = B.CreateNeg(TermVal, "kw.m3.neg");
-      } else {
-        Acc = B.CreateMul(TermVal, ConstantInt::getSigned(Ty, c), "kw.m3.cm");
-      }
-    } else {
+  auto emitRange = [&](size_t lo, size_t hi, Value *HeadBias, bool SubBias) -> Value * {
+    Value *Acc = SubBias ? B.CreateNeg(HeadBias, "kw.m3.qn") : HeadBias;
+    for (size_t i = lo; i <= hi && i < BestTerms.size(); ++i) {
+      const ChosenTerm &T = BestTerms[i];
+      Value *TermVal = T.isCompound ? emitCompoundExpr(B, T.idx, X, Y, Z)
+                                    : emitBasisTerm(B, T.idx, X, Y, Z);
+      int c = T.coeff;
       if (c == 1) {
         Acc = B.CreateAdd(Acc, TermVal, "kw.m3.add");
       } else if (c == -1) {
         Acc = B.CreateSub(Acc, TermVal, "kw.m3.sub");
       } else if (c == 2) {
-        Acc = B.CreateAdd(Acc, B.CreateShl(TermVal, ConstantInt::get(Ty, 1), "kw.m3.sh"),
+        Acc = B.CreateAdd(Acc, B.CreateShl(TermVal, ConstantInt::get(Ty, 1), "kw.m3.sh2"),
                           "kw.m3.a2");
       } else if (c == -2) {
-        Acc = B.CreateSub(Acc, B.CreateShl(TermVal, ConstantInt::get(Ty, 1), "kw.m3.sh"),
+        Acc = B.CreateSub(Acc, B.CreateShl(TermVal, ConstantInt::get(Ty, 1), "kw.m3.sh2"),
                           "kw.m3.s2");
       } else if (c > 0) {
         Acc = B.CreateAdd(
@@ -498,12 +546,16 @@ static Value *emitSynthesized3VarMba(IRBuilder<> &B, Module &M, unsigned Opcode,
             "kw.m3.sm");
       }
     }
-    if (i == BarrierIdx) {
-      Acc = bounceThroughScratch(B, M, Acc, Z, MbaScratch, rng);
-    }
-  }
+    return Acc;
+  };
 
-  return Acc;
+  Value *QPre = buildNonlinearBias(false);
+  Value *Pre = emitRange(0, BarrierIdx, QPre, QFlipSign);
+  Value *PreB = bounceThroughScratch(B, M, Pre, Z, MbaScratch, rng);
+  Value *QPost = buildNonlinearBias(true);
+  Value *Post = emitRange(BarrierIdx + 1, BestTerms.size() - 1, QPost, !QFlipSign);
+  Value *PostB = bounceThroughScratch(B, M, Post, X, MbaScratch, rng);
+  return B.CreateAdd(PreB, PostB, "kw.m3.fin");
 }
 
 static Value *harvestDominatingZ(IRBuilder<> &B, Module &M, Function &F, BasicBlock *CurBB,
@@ -992,7 +1044,8 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
       Value *Cond = SI->getCondition();
       Value *A = SI->getTrueValue();
       Value *C = SI->getFalseValue();
-      Value *Mask = B.CreateSExt(Cond, Ty, "kw.mba.sm");
+      Value *Mask = bounceThroughScratch(B, M, B.CreateSExt(Cond, Ty, "kw.mba.sm"), C,
+                                         ensureMbaScratch(), rng);
       Value *Diff = B.CreateXor(A, C, "kw.mba.sx");
       Value *Rep = B.CreateXor(C, B.CreateAnd(Mask, Diff, "kw.mba.sa"), "kw.mba.sel");
       SI->replaceAllUsesWith(Rep);
@@ -1089,7 +1142,7 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
             }
           }
         } else {
-          unsigned NestedProb = (round == 1) ? 25u : 15u;
+          unsigned NestedProb = (round == 1) ? 10u : 6u;
           bool isMbaBorn = !PreRound0Snapshot.count(BO) ||
                            BO->getName().starts_with("kw.mba.") ||
                            BO->getName().starts_with("kw.m3.");
@@ -1108,8 +1161,8 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
       worklist.push_back(BO);
     }
     unsigned ObfCap = (round == 0)
-                          ? ((densityPct >= 90u) ? 160u : 80u)
-                          : ((round == 1) ? 160u : 96u);
+                          ? ((densityPct >= 90u) ? 96u : 64u)
+                          : ((round == 1) ? 36u : 24u);
     unsigned ObfAdded = 0;
     for (BinaryOperator *BO : obfOps) {
       if (worklist.size() >= Budget || ObfAdded >= ObfCap) break;
@@ -1264,13 +1317,6 @@ unsigned runMbaSubstitution(Function &F, Module &M, unsigned densityPct, unsigne
       }
 
       if (Replacement) {
-        if (round >= 1 && !Ty->isVectorTy() && Ty->isIntegerTy() &&
-            Ty->getIntegerBitWidth() <= 64) {
-          AllocaInst *PostScratch = ensureMbaScratch();
-          if (PostScratch) {
-            Replacement = bounceThroughScratch(B, M, Replacement, RHS, PostScratch, rng);
-          }
-        }
         BO->replaceAllUsesWith(Replacement);
         BO->eraseFromParent();
         ++TotalSubs;

@@ -263,27 +263,27 @@ PassConfig PassConfig::fromEnvironment(const Module &M, bool AtO0) {
     } else if (P == "strong") {
       Cfg.passes = parsePassList("all");
       Cfg.splitCount = 3;
-      Cfg.bcfProb = 85;
-      Cfg.bcfCloneProb = 50;
-      Cfg.bcfMaxLoopDepth = 4;
-      Cfg.cffDecoyStates = 5;
-      Cfg.mbaDensity = 100;
+      Cfg.bcfProb = 55;
+      Cfg.bcfCloneProb = 30;
+      Cfg.bcfMaxLoopDepth = 1;
+      Cfg.cffDecoyStates = 4;
+      Cfg.mbaDensity = 85;
       Cfg.mbaDepth = 2;
-      Cfg.maxConstSites = 192;
-      Cfg.maxGepSites = 128;
-      Cfg.maxCmpSites = 128;
+      Cfg.maxConstSites = 144;
+      Cfg.maxGepSites = 96;
+      Cfg.maxCmpSites = 96;
     } else if (P == "max" || P == "vm") {
       Cfg.passes = parsePassList("max");
       Cfg.splitCount = 3;
-      Cfg.bcfProb = 85;
-      Cfg.bcfCloneProb = 50;
-      Cfg.bcfMaxLoopDepth = 4;
-      Cfg.cffDecoyStates = 5;
-      Cfg.mbaDensity = 100;
+      Cfg.bcfProb = 55;
+      Cfg.bcfCloneProb = 30;
+      Cfg.bcfMaxLoopDepth = 1;
+      Cfg.cffDecoyStates = 4;
+      Cfg.mbaDensity = 85;
       Cfg.mbaDepth = 2;
-      Cfg.maxConstSites = 192;
-      Cfg.maxGepSites = 128;
-      Cfg.maxCmpSites = 128;
+      Cfg.maxConstSites = 144;
+      Cfg.maxGepSites = 96;
+      Cfg.maxCmpSites = 96;
     } else {
       Cfg.passes = parsePassList("all");
     }

@@ -249,19 +249,56 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
   auto emitSplitXor32 = [&](IRBuilder<> &B, Value *A, Value *C, Value *IdxSeed) -> Value * {
     uint64_t SlotSalt = nextRand(rng) | 1ULL;
     uint32_t MemMask = static_cast<uint32_t>(nextRand(rng) | 1u);
+    unsigned Var = static_cast<unsigned>(nextRand(rng) % 4u);
+    unsigned Sh = 1u + static_cast<unsigned>(nextRand(rng) % 17u);
     Value *Seed64 =
         (IdxSeed->getType() == I64) ? IdxSeed : B.CreateZExt(IdxSeed, I64, "kw.cff.sz");
-    Value *Slot = B.CreateAnd(B.CreateXor(Seed64, ConstantInt::get(I64, SlotSalt), "kw.cff.sx"),
-                              ConstantInt::get(I64, 3), "kw.cff.sl");
+    Value *SlotMix = (Var & 1u)
+                         ? B.CreateAdd(B.CreateLShr(Seed64, ConstantInt::get(I64, Sh), "kw.cff.sr"),
+                                       ConstantInt::get(I64, SlotSalt), "kw.cff.sx")
+                         : B.CreateXor(Seed64, ConstantInt::get(I64, SlotSalt), "kw.cff.sx");
+    Value *Slot = B.CreateAnd(SlotMix, ConstantInt::get(I64, 3), "kw.cff.sl");
     Value *MPtr = B.CreateInBoundsGEP(ShadowArrTy, ShadowSlot, {Zero64, Slot}, "kw.cff.mp");
-    Value *OrV = B.CreateOr(A, C, "kw.cff.xo");
-    Value *Enc64 = B.CreateZExt(B.CreateXor(OrV, ConstantInt::get(I32, MemMask), "kw.cff.xm"), I64,
-                                "kw.cff.xz");
-    B.CreateStore(Enc64, MPtr, true);
-    Value *Rel32 = B.CreateXor(
-        B.CreateTrunc(B.CreateLoad(I64, MPtr, true, "kw.cff.xl"), I32, "kw.cff.xt"),
-        ConstantInt::get(I32, MemMask), "kw.cff.xd");
-    return B.CreateSub(Rel32, B.CreateAnd(A, C, "kw.cff.xa"), "kw.cff.xr");
+    if (Var == 0u) {
+      Value *OrV = B.CreateOr(A, C, "kw.cff.xo");
+      Value *Enc64 = B.CreateZExt(B.CreateXor(OrV, ConstantInt::get(I32, MemMask), "kw.cff.xm"), I64,
+                                  "kw.cff.xz");
+      B.CreateStore(Enc64, MPtr, true);
+      Value *Rel32 = B.CreateXor(
+          B.CreateTrunc(B.CreateLoad(I64, MPtr, true, "kw.cff.xl"), I32, "kw.cff.xt"),
+          ConstantInt::get(I32, MemMask), "kw.cff.xd");
+      return B.CreateSub(Rel32, B.CreateAnd(A, C, "kw.cff.xa"), "kw.cff.xr");
+    } else if (Var == 1u) {
+      Value *SumV = B.CreateAdd(A, C, "kw.cff.xs");
+      Value *Enc64 = B.CreateZExt(B.CreateAdd(SumV, ConstantInt::get(I32, MemMask), "kw.cff.xm"), I64,
+                                  "kw.cff.xz");
+      B.CreateStore(Enc64, MPtr, true);
+      Value *Rel32 = B.CreateSub(
+          B.CreateTrunc(B.CreateLoad(I64, MPtr, true, "kw.cff.xl"), I32, "kw.cff.xt"),
+          ConstantInt::get(I32, MemMask), "kw.cff.xd");
+      Value *And2 = B.CreateShl(B.CreateAnd(A, C, "kw.cff.xa"), ConstantInt::get(I32, 1), "kw.cff.x2");
+      return B.CreateSub(Rel32, And2, "kw.cff.xr");
+    } else if (Var == 2u) {
+      Value *Part1 = B.CreateAnd(A, B.CreateNot(C, "kw.cff.nc"), "kw.cff.p1");
+      Value *Enc64 = B.CreateZExt(B.CreateXor(Part1, ConstantInt::get(I32, MemMask), "kw.cff.xm"), I64,
+                                  "kw.cff.xz");
+      B.CreateStore(Enc64, MPtr, true);
+      Value *Rel32 = B.CreateXor(
+          B.CreateTrunc(B.CreateLoad(I64, MPtr, true, "kw.cff.xl"), I32, "kw.cff.xt"),
+          ConstantInt::get(I32, MemMask), "kw.cff.xd");
+      Value *Part2 = B.CreateAnd(B.CreateNot(A, "kw.cff.na"), C, "kw.cff.p2");
+      return B.CreateOr(Rel32, Part2, "kw.cff.xr");
+    } else {
+      Value *Part1 = B.CreateAnd(B.CreateNot(A, "kw.cff.na"), C, "kw.cff.p1");
+      Value *Enc64 = B.CreateZExt(B.CreateSub(Part1, ConstantInt::get(I32, MemMask), "kw.cff.xm"), I64,
+                                  "kw.cff.xz");
+      B.CreateStore(Enc64, MPtr, true);
+      Value *Rel32 = B.CreateAdd(
+          B.CreateTrunc(B.CreateLoad(I64, MPtr, true, "kw.cff.xl"), I32, "kw.cff.xt"),
+          ConstantInt::get(I32, MemMask), "kw.cff.xd");
+      Value *Part2 = B.CreateAnd(A, B.CreateNot(C, "kw.cff.nc"), "kw.cff.p2");
+      return B.CreateAdd(Rel32, Part2, "kw.cff.xr");
+    }
   };
 
   for (unsigned h = 0; h < NumHubs; ++h) {
@@ -373,10 +410,31 @@ bool runControlFlowFlattening(Function &F, Module &M, RuntimeKeyPool &Pool, bool
     Value *Cur = loadUnmaskedCur(B);
     uint32_t OddM = static_cast<uint32_t>((nextRand(rng) | 1ULL));
     uint32_t XorC = static_cast<uint32_t>(nextRand(rng) | 1ULL);
-    uint32_t AddC = (NextId ^ XorC) - (CurId * OddM);
-    Value *MulV = B.CreateMul(Cur, ConstantInt::get(I32, OddM), "kw.cff.dm");
-    Value *AddV = B.CreateAdd(MulV, ConstantInt::get(I32, AddC), "kw.cff.da");
-    Value *NextV = B.CreateXor(AddV, ConstantInt::get(I32, XorC), "kw.cff.dn");
+    unsigned Form = static_cast<unsigned>(nextRand(rng) % 4u);
+    Value *NextV = nullptr;
+    if (Form == 0u) {
+      uint32_t AddC = (NextId ^ XorC) - (CurId * OddM);
+      Value *MulV = B.CreateMul(Cur, ConstantInt::get(I32, OddM), "kw.cff.dm");
+      Value *AddV = B.CreateAdd(MulV, ConstantInt::get(I32, AddC), "kw.cff.da");
+      NextV = B.CreateXor(AddV, ConstantInt::get(I32, XorC), "kw.cff.dn");
+    } else if (Form == 1u) {
+      uint32_t AddC = NextId - ((CurId ^ XorC) * OddM);
+      Value *Xed = B.CreateXor(Cur, ConstantInt::get(I32, XorC), "kw.cff.dx");
+      Value *MulV = B.CreateMul(Xed, ConstantInt::get(I32, OddM), "kw.cff.dm");
+      NextV = B.CreateAdd(MulV, ConstantInt::get(I32, AddC), "kw.cff.dn");
+    } else if (Form == 2u) {
+      uint32_t SubC = (CurId * OddM) - (NextId ^ XorC);
+      Value *MulV = B.CreateMul(Cur, ConstantInt::get(I32, OddM), "kw.cff.dm");
+      Value *SubV = B.CreateSub(MulV, ConstantInt::get(I32, SubC), "kw.cff.ds");
+      NextV = B.CreateXor(SubV, ConstantInt::get(I32, XorC), "kw.cff.dn");
+    } else {
+      uint32_t X2 = static_cast<uint32_t>(nextRand(rng) | 1ULL);
+      uint32_t AddC = (NextId ^ X2) - ((CurId ^ XorC) * OddM);
+      Value *X1 = B.CreateXor(Cur, ConstantInt::get(I32, XorC), "kw.cff.dx");
+      Value *MulV = B.CreateMul(X1, ConstantInt::get(I32, OddM), "kw.cff.dm");
+      Value *AddV = B.CreateAdd(MulV, ConstantInt::get(I32, AddC), "kw.cff.da");
+      NextV = B.CreateXor(AddV, ConstantInt::get(I32, X2), "kw.cff.dn");
+    }
     B.CreateStore(stepPathAndMask(B, NextV), StateVar, true);
   };
 
